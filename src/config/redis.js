@@ -6,7 +6,8 @@ const { supportsFancyNameRepair, isFallbackFancyName } = require("../services/fa
 const logger = require("../utils/logger");
 const { integer } = require("./env");
 const { setBounded } = require("../utils/boundedMap");
-const { providerLimits, persistLimits } = require("../utils/marketLimits");
+const { providerLimits, persistLimits, isMirrorMatchOdds } = require("../utils/marketLimits");
+const top6060Cache = require("../services/top6060SettingsCache");
 const marketTrace = require("../utils/marketTrace");
 const { audit } = require("../utils/eventAudit");
 const closedFancies = require("../services/closedFancyTracker");
@@ -1522,12 +1523,13 @@ async function writeMarketSettings(item) {
   if (!validMarketIdentifier(marketId) || !/^\d+$/.test(eventId) || !Object.keys(limits).length) return null;
   return withEventLock(eventId, async () => {
     const connection = await getSourcePool().getConnection();
+    let matchOdds = false;
     try {
       await connection.beginTransaction();
       const [targets] = await connection.query(
-        `SELECT marketid FROM t_market WHERE marketid=? AND eventid=?
+        `SELECT marketid,marketname FROM t_market WHERE marketid=? AND eventid=?
          UNION ALL
-         SELECT fancyid AS marketid FROM t_matchfancy WHERE fancyid=? AND eventid=?`,
+         SELECT fancyid AS marketid,NULL AS marketname FROM t_matchfancy WHERE fancyid=? AND eventid=?`,
         [marketId, eventId, marketId, eventId],
       );
       if (!targets.length) {
@@ -1535,6 +1537,7 @@ async function writeMarketSettings(item) {
         error.code = "MARKET_SETTINGS_TARGET_MISSING";
         throw error;
       }
+      matchOdds = targets.some((target) => isMirrorMatchOdds(target.marketname, marketId));
       const rows = [{ marketId, eventId, ...limits }];
       await persistLimits(connection, rows);
       await persistLimits(connection, rows, true);
@@ -1546,6 +1549,14 @@ async function writeMarketSettings(item) {
       connection.release();
     }
     invalidateMarkets([marketId]);
+    // Another team's cache: a failure there is logged and never fails this write or its retries.
+    if (matchOdds) {
+      void top6060Cache
+        .floorMatchOdds(eventId, marketId, limits.providerMaxBet)
+        .catch((error) =>
+          logger.error("[Top6060Redis] match settings update failed", { eventId, marketId, error: error.message }),
+        );
+    }
     const redis = await getRedisClient();
     if (!redis?.isOpen) throw new Error("Redis unavailable while publishing market settings");
     const key = `${process.env.REDIS_TICK_KEY_PREFIX || "Data-Rs:"}${eventId}`;

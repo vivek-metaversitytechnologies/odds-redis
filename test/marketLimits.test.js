@@ -49,7 +49,7 @@ test("market settings persist both DB tables and preserve live prices across lat
       staged = [];
     },
     query: async (sql, params) => {
-      if (sql.includes("SELECT marketid FROM t_market")) {
+      if (sql.includes("SELECT marketid,marketname FROM t_market")) {
         const [marketId, eventId] = params;
         const row = rows.get(marketId);
         return [row && String(row.eventid) === String(eventId) ? [{ marketid: marketId }] : []];
@@ -168,4 +168,38 @@ test("market settings reject an unknown market/event pair", async (t) => {
     redis.writeMarketSettings({ eid: 77, mid: "1.missing", settings: { ms: 10, mas: 100 } }),
     /target not found/,
   );
+});
+
+test("only the mirror's Match Odds get a max stake of at least 10000; the source keeps the provider's value", async (t) => {
+  process.env.MIRROR_DB_ENABLED = "true";
+  process.env.MIRROR_DB_HOST = "mirror.test";
+  const mirror = require("../src/config/mirrorDb");
+  const redis = require("../src/config/redis");
+  const pushed = [];
+  t.mock.method(redis, "getRedisClient", async () => ({
+    isOpen: true,
+    rPush: async (key, value) => pushed.push(JSON.parse(value).sql),
+    memoryUsage: async () => null,
+  }));
+  const sourceLog = [];
+  const source = { query: async (sql, params) => (sourceLog.push([sql, params]), [[]]), release: () => {} };
+  const connection = await mirror.wrapPool({ getConnection: async () => source }).getConnection();
+  const { persistLimits } = require("../src/utils/marketLimits");
+  const rows = [
+    { marketId: "1.1", eventId: "7", providerMaxBet: 500 },
+    { marketId: "1.2", eventId: "7", providerMaxBet: 50000 },
+  ];
+  await persistLimits(connection, rows);
+  await persistLimits(connection, rows, true);
+  await mirror.flushRecording();
+  assert.match(sourceLog[0][0], /SET target\.maxbet=limits_update\.maxbet$/);
+  assert.deepEqual(sourceLog[0][1], ["1.1", "7", 500, "1.2", "7", 50000]);
+  assert.equal(pushed.length, 2);
+  assert.match(
+    pushed[0][0],
+    /SET target\.maxbet=IF\(LOWER\(target\.marketname\)='match odds' AND target\.marketid NOT LIKE '%-BM2',GREATEST\(limits_update\.maxbet,10000\),limits_update\.maxbet\)$/,
+  );
+  assert.match(pushed[0][0], /SELECT '1\.1' AS marketid, '7' AS eventid, 500 AS maxbet/);
+  // Fancies are mirrored exactly as written to the source.
+  assert.match(pushed[1][0], /^UPDATE t_matchfancy[\s\S]*SET target\.maxbet=limits_update\.maxbet$/);
 });

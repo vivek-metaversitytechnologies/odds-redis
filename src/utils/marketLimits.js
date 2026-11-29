@@ -1,3 +1,5 @@
+const { queryWithMirror } = require("../config/mirrorDb");
+
 function limitNumber(value) {
   if (!["number", "string"].includes(typeof value) || String(value).trim() === "") return null;
   const number = Number(value);
@@ -11,18 +13,42 @@ function providerLimits(settings) {
   return max === null ? {} : { providerMaxBet: max };
 }
 
+// The mirror (top6060) site never shows a Match Odds max stake below this; higher provider values
+// and every other market type pass through unchanged.
+const MIRROR_MIN_MAX_BET = 10000;
+
+// JS form of the mirror statement's condition below.
+function isMirrorMatchOdds(marketName, marketId) {
+  return (
+    String(marketName || "")
+      .trim()
+      .toLowerCase() === "match odds" && !/-BM2$/i.test(String(marketId || ""))
+  );
+}
+
 async function persistLimits(connection, rows, fancy = false) {
   const supplied = rows.filter((row) => row.providerMaxBet != null);
   if (!supplied.length) return;
   const table = fancy ? "t_matchfancy" : "t_market";
   const id = fancy ? "fancyid" : "marketid";
   const selects = supplied.map(() => "SELECT ? AS marketid, ? AS eventid, ? AS maxbet").join(" UNION ALL ");
-  await connection.query(
+  const sql = (value) =>
     `UPDATE ${table} AS target JOIN (${selects}) AS limits_update
        ON target.${id}=limits_update.marketid AND target.eventid=limits_update.eventid
-     SET target.maxbet=limits_update.maxbet`,
-    supplied.flatMap((row) => [row.marketId, row.eventId, row.providerMaxBet]),
+     SET target.maxbet=${value}`;
+  const params = supplied.flatMap((row) => [row.marketId, row.eventId, row.providerMaxBet]);
+  if (fancy) return connection.query(sql("limits_update.maxbet"), params);
+  await queryWithMirror(
+    connection,
+    sql("limits_update.maxbet"),
+    params,
+    sql(
+      // A Bookmaker2 clone (`-BM2`) can carry the Match Odds name but is a bookmaker market.
+      `IF(LOWER(target.marketname)='match odds' AND target.marketid NOT LIKE '%-BM2',` +
+        `GREATEST(limits_update.maxbet,${MIRROR_MIN_MAX_BET}),limits_update.maxbet)`,
+    ),
+    params,
   );
 }
 
-module.exports = { providerLimits, persistLimits };
+module.exports = { MIRROR_MIN_MAX_BET, isMirrorMatchOdds, providerLimits, persistLimits };
