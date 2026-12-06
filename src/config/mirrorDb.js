@@ -76,7 +76,6 @@ const EXCLUSIONS = {
   ],
 };
 
-let recording = Promise.resolve();
 const targets = new Map();
 
 // Per-database runtime state. A target is "MIRROR_DB" (top6060) or an extra database's name.
@@ -90,6 +89,8 @@ function target(prefix) {
       // false until the first batch has swept every row, not just the batch's own, for exclusions.
       swept: false,
       excludedMarkets: new Set(),
+      // Outbox pushes run in order per database, and in parallel across databases.
+      recording: Promise.resolve(),
       stats: {
         recorded: 0,
         applied: 0,
@@ -188,9 +189,10 @@ function record(statements, prefixes = mirrorTargets()) {
     const sql = statements.map((statement) => (typeof statement === "function" ? statement(prefix) : statement));
     if (!sql.some(Boolean)) continue;
     const entry = JSON.stringify({ at, sql: sql.filter(Boolean) });
-    const { stats } = target(prefix);
+    const state = target(prefix);
+    const { stats } = state;
     stats.recorded += 1;
-    recording = recording
+    state.recording = state.recording
       .then(() => pushEntry(prefix, entry))
       .catch((error) => {
         stats.lost += 1;
@@ -211,30 +213,27 @@ async function pushEntry(prefix, entry) {
   const { stats } = target(prefix);
   const key = outboxKey(prefix);
   const max = integer("MIRROR_OUTBOX_MAX_ENTRIES", 200000, { min: 1000 });
-  const length = await redis.rPush(key, entry);
+  const maxBytes = integer("MIRROR_OUTBOX_MAX_BYTES", 5 * 1024 * 1024, { min: 0 });
+  // Sent together, so a push costs one round trip to Redis. The size is estimated from a sample
+  // of elements, so it stays cheap on a long list; a failed estimate only skips the byte cap.
+  const [length, bytes] = await Promise.all([
+    redis.rPush(key, entry),
+    maxBytes ? redis.memoryUsage(key).catch(() => null) : null,
+  ]);
   if (length > max) {
     await redis.lTrim(key, -max, -1);
     stats.dropped += length - max;
     logger.error("[Mirror] outbox full; oldest entries dropped", { key, dropped: length - max, max });
     return;
   }
-  await capOutboxBytes(redis, key, length, stats);
+  await capOutboxBytes(redis, key, length, bytes, maxBytes, stats);
 }
 
 // The outbox shares Redis with the live odds data. Unbounded during a mirror outage, it filled
 // the instance, Redis evicted the odds keys and refused every write. Kept under a byte budget,
 // an outage costs the mirror its oldest writes instead.
-async function capOutboxBytes(redis, key, length, stats) {
-  const maxBytes = integer("MIRROR_OUTBOX_MAX_BYTES", 5 * 1024 * 1024, { min: 0 });
-  if (!maxBytes) return;
-  let bytes;
-  try {
-    // Estimated from a sample of elements, so this stays cheap on a long list.
-    bytes = await redis.memoryUsage(key);
-  } catch {
-    return;
-  }
-  if (!bytes || bytes <= maxBytes) return;
+async function capOutboxBytes(redis, key, length, bytes, maxBytes, stats) {
+  if (!maxBytes || !bytes || bytes <= maxBytes) return;
   const dropped = length - Math.floor((length * maxBytes) / bytes);
   if (dropped <= 0) return;
   await redis.lTrim(key, dropped, -1);
@@ -625,7 +624,7 @@ async function getMirrorStatus(prefix = PRIMARY) {
 
 // Resolves once every committed write so far has reached the outbox.
 function flushRecording() {
-  return recording;
+  return Promise.all([...targets.values()].map((state) => state.recording));
 }
 
 async function closeMirror() {
@@ -634,7 +633,7 @@ async function closeMirror() {
     state.swept = false;
     clearTimeout(state.timer);
   }
-  await recording;
+  await flushRecording();
   for (const [prefix, state] of targets) {
     if (state.lockToken) {
       try {

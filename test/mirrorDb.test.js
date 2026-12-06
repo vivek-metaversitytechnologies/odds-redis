@@ -488,3 +488,27 @@ test("testant's outbox never receives the rows it excludes; top6060 still gets t
   ]);
   assert.equal((await mirror.getMirrorStatus("testant")).withheld, 7);
 });
+
+test("outbox pushes to different client databases run in parallel, one round trip each", async (t) => {
+  withTestant(t);
+  const client = fakeRedis();
+  // Every Redis call takes 40ms, as a remote Redis does.
+  const slow = (fn) => async (...args) => {
+    const result = await fn(...args);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    return result;
+  };
+  client.rPush = slow(client.rPush);
+  client.memoryUsage = slow(client.memoryUsage);
+  t.mock.method(redis, "getRedisClient", async () => client);
+  const pool = mirror.wrapPool(fakeSource([]));
+
+  const started = Date.now();
+  await pool.query("UPDATE t_market SET isactive=? WHERE marketid=?", [false, "1.1"]);
+  await pool.query("UPDATE t_market SET isactive=? WHERE marketid=?", [false, "1.2"]);
+  await mirror.flushRecording();
+  // Two writes x two databases: four sequential pushes of two round trips each would take 320ms.
+  assert.ok(Date.now() - started < 140, `took ${Date.now() - started}ms`);
+  assert.equal(client.lists.get(mirror.outboxKey()).length, 2);
+  assert.equal(client.lists.get(mirror.outboxKey("testant")).length, 2);
+});
