@@ -1,6 +1,8 @@
 const { writeProviderLog } = require("../utils/providerFileLogger");
 const logger = require("../utils/logger");
 const Bottleneck = require("bottleneck");
+const http = require("node:http");
+const https = require("node:https");
 const { integer } = require("../config/env");
 const providerMetrics = require("./providerMetrics");
 
@@ -25,6 +27,33 @@ const providerLimiter = new Bottleneck({
   reservoirRefreshInterval: VENDOR_WINDOW_MS,
 });
 const activeControllers = new Set();
+
+// Not global fetch: Node's bundled undici throws an uncatchable AssertionError (Parser.finish via
+// onHttpSocketEnd) when the provider closes TLS mid-response, which crashed the process ~2-3x/day.
+// node:https reports the same failure as an ordinary rejected request, so the retry loop handles it.
+function httpRequest(url, { method, headers, body, signal }) {
+  return new Promise((resolve, reject) => {
+    const request = (url.protocol === "http:" ? http : https).request(url, { method, headers, signal }, (response) => {
+      const chunks = [];
+      response.on("data", (chunk) => chunks.push(chunk));
+      response.on("error", reject);
+      response.on("end", () => {
+        if (!response.complete) return reject(new Error("Provider closed the connection mid-response"));
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve({
+          status: response.statusCode,
+          ok: response.statusCode >= 200 && response.statusCode < 300,
+          headers: { get: (name) => response.headers[name.toLowerCase()] ?? null },
+          text: async () => text,
+        });
+      });
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+// Indirect so tests can stub the transport.
+const transport = { request: httpRequest };
 let shuttingDown = false;
 let blockedUntil = 0;
 const requestAttempts = [];
@@ -311,7 +340,7 @@ async function request(
           timeoutMs ?? integer("PROVIDER_HTTP_TIMEOUT_MS", 60000, { min: 1000 }),
         );
         try {
-          return await fetch(url, {
+          return await transport.request(url, {
             method,
             headers: {
               Accept: "application/json",
@@ -445,6 +474,7 @@ function postIds(path, ids, { source } = {}) {
 }
 
 module.exports = {
+  transport,
   providerLimiter,
   getProviderRateLimitStatus,
   providerBudget,

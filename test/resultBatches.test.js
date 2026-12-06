@@ -21,7 +21,7 @@ test("result batches never exceed the id count or id-length limits", () => {
 
 test("provider.results splits an oversized id list and merges the rows", async (t) => {
   const bodies = [];
-  t.mock.method(global, "fetch", async (_url, init) => {
+  t.mock.method(provider.transport, "request", async (_url, init) => {
     const { mids } = JSON.parse(init.body);
     bodies.push(mids.length);
     return new Response(JSON.stringify({ data: mids.map((marketId) => ({ marketId, result: "1" })) }), { status: 200 });
@@ -38,7 +38,7 @@ test("provider.results splits an oversized id list and merges the rows", async (
 
 test("a small id list is one untouched request", async (t) => {
   const bodies = [];
-  t.mock.method(global, "fetch", async (_url, init) => {
+  t.mock.method(provider.transport, "request", async (_url, init) => {
     bodies.push(JSON.parse(init.body));
     return new Response(JSON.stringify({ data: [] }), { status: 200 });
   });

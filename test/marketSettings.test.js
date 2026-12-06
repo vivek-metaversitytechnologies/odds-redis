@@ -117,7 +117,7 @@ test("missing event ids are resolved from the market table and unusable items ar
 
 test("provider client posts mids to the settings endpoint", async (t) => {
   const seen = [];
-  t.mock.method(global, "fetch", async (url, init) => {
+  t.mock.method(provider.transport, "request", async (url, init) => {
     seen.push({ url: String(url), method: init.method, body: JSON.parse(init.body) });
     return new Response("[]", { status: 200 });
   });

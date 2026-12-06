@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const request = require("supertest");
 const { createApp } = require("../src/app");
+const provider = require("../src/services/providerApi");
 
 process.env.INTERNAL_API_KEY = "vendor-explorer-test-key";
 
@@ -39,7 +40,7 @@ test("explorer rejects unknown endpoints and missing path params", async () => {
 
 test("explorer forwards query, path params and body to the vendor", async (t) => {
   const calls = [];
-  t.mock.method(global, "fetch", async (url, init) => {
+  t.mock.method(provider.transport, "request", async (url, init) => {
     calls.push({ url: String(url), method: init.method, body: init.body });
     return new Response(JSON.stringify({ data: [{ id: 1 }] }), { status: 200 });
   });
@@ -59,7 +60,7 @@ test("explorer forwards query, path params and body to the vendor", async (t) =>
 
 test("explorer returns the vendor's error body instead of failing", async (t) => {
   let attempts = 0;
-  t.mock.method(global, "fetch", async () => {
+  t.mock.method(provider.transport, "request", async () => {
     attempts += 1;
     return new Response(JSON.stringify({ message: "bad market" }), { status: 400 });
   });
