@@ -4,7 +4,8 @@ const { setBounded } = require("../utils/boundedMap");
 const { audit } = require("../utils/eventAudit");
 
 const observations = new Map();
-const confirmedEvents = new Set();
+// Event id -> the sources that confirmed it finished.
+const confirmedEvents = new Map();
 
 function requiredConfirmations() {
   return integer("EVENT_TERMINAL_CONFIRMATIONS", 2, { min: 1, max: 10 });
@@ -27,7 +28,7 @@ function observationKey(eventId, source) {
   return `${Number(eventId)}:${String(source || "unknown")}`;
 }
 
-function observe({ eventId, source, terminal, evidence = null }) {
+function observe({ eventId, source, terminal, evidence = null, required: needed }) {
   const id = Number(eventId);
   if (!Number.isInteger(id) || id <= 0) {
     return { valid: false, confirmed: false, execute: false, count: 0 };
@@ -46,10 +47,13 @@ function observe({ eventId, source, terminal, evidence = null }) {
   const previousAt = Date.parse(previous?.observedAt || "");
   const consecutive = Number.isFinite(previousAt) && now - previousAt <= confirmationWindowMs();
   const count = (consecutive ? previous.count : 0) + 1;
-  const required = requiredConfirmations();
+  const required = needed ?? requiredConfirmations();
   const confirmed = count >= required;
   setBounded(observations, key, { count, evidence, observedAt: new Date().toISOString() }, 10000);
-  if (confirmed) confirmedEvents.add(id);
+  if (confirmed) {
+    if (!confirmedEvents.has(id)) confirmedEvents.set(id, new Set());
+    confirmedEvents.get(id).add(String(source || "unknown"));
+  }
   const execute = confirmed && !dryRun();
   audit("terminal.observed", id, { source, count, required, confirmed, execute, dryRun: dryRun(), evidence });
   logger[confirmed ? "warn" : "info"]("[EventLifecycle] terminal observation", {
@@ -65,9 +69,17 @@ function observe({ eventId, source, terminal, evidence = null }) {
   return { valid: true, confirmed, execute, count, required, dryRun: dryRun() };
 }
 
-function clearConfirmed(eventId, reason = "active-authoritative-state") {
+// With `source`, withdraws only that source's confirmation; the event stays confirmed while
+// another source still holds it.
+function clearConfirmed(eventId, reason = "active-authoritative-state", source = null) {
   const id = Number(eventId);
-  if (!confirmedEvents.delete(id)) return false;
+  const sources = confirmedEvents.get(id);
+  if (!sources) return false;
+  if (source !== null) {
+    if (!sources.delete(String(source))) return false;
+    if (sources.size) return false;
+  }
+  confirmedEvents.delete(id);
   logger.info("[EventLifecycle] confirmed terminal state cleared", { eventId: id, reason });
   return true;
 }
@@ -83,7 +95,7 @@ function getStatus() {
     confirmationWindowMs: confirmationWindowMs(),
     pendingObservations: observations.size,
     confirmedEvents: confirmedEvents.size,
-    confirmedEventIds: [...confirmedEvents].slice(0, 100),
+    confirmedEventIds: [...confirmedEvents.keys()].slice(0, 100),
   };
 }
 

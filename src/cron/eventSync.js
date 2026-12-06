@@ -174,6 +174,23 @@ async function terminalPrimaryEventIds(events) {
   return new Set(rows.map((row) => Number(row.eventid)).filter(Number.isInteger));
 }
 
+// The event feed's gameOver flickers on live cricket for 2-3 polls; while a primary market is
+// unsettled it closes the event only after this many consecutive polls (the market's own
+// game-over closes a real finish first).
+const OPEN_PRIMARY_FEED_CONFIRMATIONS = 10;
+
+// Events with a Match Odds or Bookmaker market not yet terminally settled (status=1).
+async function openPrimaryEventIds(events) {
+  const eventIds = [...new Set((events || []).map((event) => Number(event.eventId)).filter(Number.isInteger))];
+  if (!eventIds.length) return new Set();
+  const [rows] = await getSourcePool().query(
+    `SELECT DISTINCT eventid FROM t_market
+      WHERE eventid IN (${eventIds.map(() => "?").join(",")}) AND status=? AND ${PRIMARY_MARKET_SQL}`,
+    [...eventIds, true],
+  );
+  return new Set(rows.map((row) => Number(row.eventid)).filter(Number.isInteger));
+}
+
 function vendorRows(response) {
   return Array.isArray(response?.data) ? response.data : Array.isArray(response) ? response : [];
 }
@@ -362,6 +379,7 @@ async function syncEvents() {
     // has emitted gameOver. Preserve that terminal state until discovery sees a
     // replacement active Match Odds or Bookmaker market.
     const terminalEventIds = await terminalPrimaryEventIds(events);
+    const openPrimaryIds = await openPrimaryEventIds(events.filter((event) => event.gameOver));
     const confirmedVendorTerminalIds = new Set();
     for (const event of events) {
       const decision = lifecycle.observe({
@@ -369,8 +387,13 @@ async function syncEvents() {
         source: "event-feed",
         terminal: event.gameOver,
         evidence: event.gameOver ? { eventGameOver: true } : null,
+        required: openPrimaryIds.has(event.eventId) ? OPEN_PRIMARY_FEED_CONFIRMATIONS : undefined,
       });
       if (decision.confirmed) confirmedVendorTerminalIds.add(event.eventId);
+    }
+    // The vendor listing a match as running again withdraws the feed's own earlier confirmation.
+    for (const event of listedEvents) {
+      if (!event.gameOver) lifecycle.clearConfirmed(event.eventId, "event-feed-active", "event-feed");
     }
     const terminalDryRun = lifecycle.dryRun();
     const effectiveEvents = events.map((event) =>
