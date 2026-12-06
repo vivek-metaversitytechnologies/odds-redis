@@ -49,10 +49,11 @@ test("market settings persist both DB tables and preserve live prices across lat
       staged = [];
     },
     query: async (sql, params) => {
-      if (sql.includes("SELECT marketid,marketname FROM t_market")) {
+      if (sql.includes("SELECT marketid,marketname,maxbet FROM t_market")) {
         const [marketId, eventId] = params;
         const row = rows.get(marketId);
-        return [row && String(row.eventid) === String(eventId) ? [{ marketid: marketId }] : []];
+        const name = row?.fancyid ? null : row?.marketname;
+        return [row && String(row.eventid) === String(eventId) ? [{ marketid: marketId, marketname: name, maxbet: row.maxbet }] : []];
       }
       assert.match(sql, /target.eventid=limits_update.eventid/);
       if (failFancy && sql.includes("t_matchfancy")) throw new Error("DB failure");
@@ -60,8 +61,9 @@ test("market settings persist both DB tables and preserve live prices across lat
       const [id, eventId, max] = params;
       const row = rows.get(id);
       if (row && String(row.eventid) === eventId && Boolean(row.fancyid) === sql.includes("t_matchfancy")) {
+        const floored = sql.includes("GREATEST") && row.marketname === "Match Odds" ? Math.max(max, 10000) : max;
         staged.push(() => {
-          row.maxbet = max;
+          row.maxbet = floored;
         });
       }
       return [{ affectedRows: row ? 1 : 0 }];
@@ -118,11 +120,7 @@ test("market settings persist both DB tables and preserve live prices across lat
   assert.deepEqual(update.payload.LineMarket[0], { ...before, maxBet: 200000 });
   assert.equal(rows.get("1.9904").minbet, 100);
   assert.equal(rows.get("1.9904").maxbet, 200000);
-  assert.deepEqual(await redis.writeMarketSettings(settings), {
-    eventId: "9904",
-    payload: null,
-    published: false,
-  });
+  assert.equal(await redis.writeMarketSettings(settings), null, "already stored: nothing to do");
   await redis.writeTicks([{ ...tick, r: [{ rid: 1, s: "ACTIVE", b1: 82 }] }]);
   const after = JSON.parse(store.get("Data-Rs:9904")).LineMarket[0];
   assert.equal(after.minBet, 100);
@@ -163,6 +161,14 @@ test("market settings persist both DB tables and preserve live prices across lat
   });
   assert.equal(rows.get("1.9905").maxbet, 7000);
   assert.equal(store.has("Data-Rs:9905"), false);
+
+  // Match Odds keep at least 10000 in the source too; a provider value under it, once stored, is no change.
+  rows.set("1.9906", { marketid: "1.9906", eventid: 9906, marketname: "Match Odds", isactive: true, minbet: 100, maxbet: 1000 });
+  assert.ok(await redis.writeMarketSettings({ eid: 9906, mid: "1.9906", settings: { mas: 1 } }));
+  assert.equal(rows.get("1.9906").maxbet, 10000);
+  assert.equal(await redis.writeMarketSettings({ eid: 9906, mid: "1.9906", settings: { mas: 500 } }), null);
+  await redis.writeMarketSettings({ eid: 9906, mid: "1.9906", settings: { mas: 50000 } });
+  assert.equal(rows.get("1.9906").maxbet, 50000);
 });
 
 test("market settings reject an unknown market/event pair", async (t) => {
@@ -181,7 +187,7 @@ test("market settings reject an unknown market/event pair", async (t) => {
   );
 });
 
-test("only the mirror's Match Odds get a max stake of at least 10000; the source keeps the provider's value", async (t) => {
+test("Match Odds get a max stake of at least 10000 in the source and every mirror", async (t) => {
   process.env.MIRROR_DB_ENABLED = "true";
   process.env.MIRROR_DB_HOST = "mirror.test";
   const mirror = require("../src/config/mirrorDb");
@@ -203,7 +209,8 @@ test("only the mirror's Match Odds get a max stake of at least 10000; the source
   await persistLimits(connection, rows);
   await persistLimits(connection, rows, true);
   await mirror.flushRecording();
-  assert.match(sourceLog[0][0], /SET target\.maxbet=limits_update\.maxbet$/);
+  assert.match(sourceLog[0][0], /GREATEST\(limits_update\.maxbet,10000\)/);
+  assert.equal(pushed[0][0].replace(/SELECT .* AS maxbet\)/, ""), sourceLog[0][0].replace(/SELECT .* AS maxbet\)/, ""));
   assert.deepEqual(sourceLog[0][1], ["1.1", "7", 500, "1.2", "7", 50000]);
   assert.equal(pushed.length, 2);
   assert.match(

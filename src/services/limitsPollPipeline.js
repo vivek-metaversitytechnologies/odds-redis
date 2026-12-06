@@ -204,7 +204,8 @@ function createPipeline({ name, groups, defaults }) {
       run.changed += 1;
       const item = { eid: raw.eid ?? target.eid, mid, settings: { ms: settings.ms, mas: settings.mas } };
       try {
-        await websocket.applyMarketSettings(item);
+        // null: already stored (a floored Match Odds), nothing written.
+        if (!(await websocket.applyMarketSettings(item))) continue;
         run.applied += 1;
         writeMarketLimitsOutcome("POLLED", item);
       } catch (error) {

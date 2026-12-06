@@ -6,7 +6,7 @@ const { supportsFancyNameRepair, isFallbackFancyName } = require("../services/fa
 const logger = require("../utils/logger");
 const { integer } = require("./env");
 const { setBounded } = require("../utils/boundedMap");
-const { providerLimits, persistLimits, isMirrorMatchOdds } = require("../utils/marketLimits");
+const { MIRROR_MIN_MAX_BET, providerLimits, persistLimits, isMirrorMatchOdds, storedMaxBet } = require("../utils/marketLimits");
 const top6060Cache = require("../services/top6060SettingsCache");
 const marketTrace = require("../utils/marketTrace");
 const { audit } = require("../utils/eventAudit");
@@ -1536,12 +1536,13 @@ async function writeMarketSettings(item) {
   return withEventLock(eventId, async () => {
     const connection = await getSourcePool().getConnection();
     let matchOdds = false;
+    let written = false;
     try {
       await connection.beginTransaction();
       const [targets] = await connection.query(
-        `SELECT marketid,marketname FROM t_market WHERE marketid=? AND eventid=?
+        `SELECT marketid,marketname,maxbet FROM t_market WHERE marketid=? AND eventid=?
          UNION ALL
-         SELECT fancyid AS marketid,NULL AS marketname FROM t_matchfancy WHERE fancyid=? AND eventid=?`,
+         SELECT fancyid AS marketid,NULL AS marketname,maxbet FROM t_matchfancy WHERE fancyid=? AND eventid=?`,
         [marketId, eventId, marketId, eventId],
       );
       if (!targets.length) {
@@ -1550,9 +1551,15 @@ async function writeMarketSettings(item) {
         throw error;
       }
       matchOdds = targets.some((target) => isMirrorMatchOdds(target.marketname, marketId));
-      const rows = [{ marketId, eventId, ...limits }];
-      await persistLimits(connection, rows);
-      await persistLimits(connection, rows, true);
+      // A floored Match Odds differs from the provider's value forever; the poll must not rewrite it.
+      written = targets.some(
+        (target) => Number(target.maxbet) !== storedMaxBet(target.marketname, marketId, limits.providerMaxBet),
+      );
+      if (written) {
+        const rows = [{ marketId, eventId, ...limits }];
+        await persistLimits(connection, rows);
+        await persistLimits(connection, rows, true);
+      }
       await connection.commit();
     } catch (error) {
       await connection.rollback();
@@ -1561,26 +1568,27 @@ async function writeMarketSettings(item) {
       connection.release();
     }
     invalidateMarkets([marketId]);
+    const maxBet = matchOdds ? Math.max(limits.providerMaxBet, MIRROR_MIN_MAX_BET) : limits.providerMaxBet;
     // Other teams' caches: a failure there is logged and never fails this write or its retries.
-    if (matchOdds) void top6060Cache.floorMatchOddsEverywhere(eventId, marketId, limits.providerMaxBet);
+    if (matchOdds && written) void top6060Cache.floorMatchOddsEverywhere(eventId, marketId, limits.providerMaxBet);
     const redis = await getRedisClient();
     if (!redis?.isOpen) throw new Error("Redis unavailable while publishing market settings");
     const key = `${process.env.REDIS_TICK_KEY_PREFIX || "Data-Rs:"}${eventId}`;
     const current = eventPayloadCache.get(eventId) || JSON.parse((await redis.get(key)) || "null");
     // No snapshot to patch: the committed DB row is the source a later snapshot reads maxBet from.
-    if (!current) return { eventId, payload: null, published: false };
+    if (!current) return written ? { eventId, payload: null, published: false } : null;
     const payload = normalizeEventPayload(structuredClone(current));
     let changed = false;
     for (const group of PAYLOAD_GROUPS) {
       for (const entry of payload[group]) {
         if (entryMarketId(entry) !== marketId) continue;
-        if (entry.maxBet !== limits.providerMaxBet) {
-          entry.maxBet = limits.providerMaxBet;
+        if (entry.maxBet !== maxBet) {
+          entry.maxBet = maxBet;
           changed = true;
         }
       }
     }
-    if (!changed) return { eventId, payload: null, published: false };
+    if (!changed) return written ? { eventId, payload: null, published: false } : null;
     await redis.set(key, JSON.stringify(payload), { EX: EVENT_TTL_SECONDS });
     setBounded(eventPayloadCache, eventId, payload, CACHE_LIMIT);
     return { eventId, payload, published: true };

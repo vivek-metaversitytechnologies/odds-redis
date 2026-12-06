@@ -1,5 +1,3 @@
-const { queryWithMirror } = require("../config/mirrorDb");
-
 function limitNumber(value) {
   if (!["number", "string"].includes(typeof value) || String(value).trim() === "") return null;
   const number = Number(value);
@@ -13,11 +11,11 @@ function providerLimits(settings) {
   return max === null ? {} : { providerMaxBet: max };
 }
 
-// The mirror (top6060) site never shows a Match Odds max stake below this; higher provider values
-// and every other market type pass through unchanged.
+// No client site (unicric on the primary DB, top6060 and the other mirrors) shows a Match Odds max
+// stake below this; higher provider values and every other market type pass through unchanged.
 const MIRROR_MIN_MAX_BET = 10000;
 
-// JS form of the mirror statement's condition below.
+// JS form of the statement's condition below.
 function isMirrorMatchOdds(marketName, marketId) {
   return (
     String(marketName || "")
@@ -38,10 +36,8 @@ async function persistLimits(connection, rows, fancy = false) {
      SET target.maxbet=${value}`;
   const params = supplied.flatMap((row) => [row.marketId, row.eventId, row.providerMaxBet]);
   if (fancy) return connection.query(sql("limits_update.maxbet"), params);
-  await queryWithMirror(
-    connection,
-    sql("limits_update.maxbet"),
-    params,
+  // Every database gets the same statement through the wrapped connection.
+  return connection.query(
     sql(
       // A Bookmaker2 clone (`-BM2`) can carry the Match Odds name but is a bookmaker market.
       `IF(LOWER(target.marketname)='match odds' AND target.marketid NOT LIKE '%-BM2',` +
@@ -51,4 +47,9 @@ async function persistLimits(connection, rows, fancy = false) {
   );
 }
 
-module.exports = { MIRROR_MIN_MAX_BET, isMirrorMatchOdds, providerLimits, persistLimits };
+// The max stake a market keeps for the provider's value.
+function storedMaxBet(marketName, marketId, providerMaxBet) {
+  return isMirrorMatchOdds(marketName, marketId) ? Math.max(providerMaxBet, MIRROR_MIN_MAX_BET) : providerMaxBet;
+}
+
+module.exports = { MIRROR_MIN_MAX_BET, isMirrorMatchOdds, storedMaxBet, providerLimits, persistLimits };
