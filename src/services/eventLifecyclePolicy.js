@@ -38,6 +38,8 @@ function observe({ eventId, source, terminal, evidence = null, required: needed 
     const previous = observations.get(key);
     observations.delete(key);
     if (previous) {
+      // A streak that broke is the evidence a vendor needs to see: what it said instead.
+      audit("terminal.cleared", id, { source, previousCount: previous.count, evidence });
       logger.info("[EventLifecycle] terminal observation cleared", { eventId: id, source });
     }
     return { valid: true, confirmed: false, execute: false, count: 0 };
@@ -55,7 +57,10 @@ function observe({ eventId, source, terminal, evidence = null, required: needed 
     confirmedEvents.get(id).add(String(source || "unknown"));
   }
   const execute = confirmed && !dryRun();
-  audit("terminal.observed", id, { source, count, required, confirmed, execute, dryRun: dryRun(), evidence });
+  // A finished match keeps reporting game-over for days; once confirmed, repeats are not audited.
+  if (count <= required) {
+    audit("terminal.observed", id, { source, count, required, confirmed, execute, dryRun: dryRun(), evidence });
+  }
   logger[confirmed ? "warn" : "info"]("[EventLifecycle] terminal observation", {
     eventId: id,
     source,

@@ -8,7 +8,9 @@ require("winston-daily-rotate-file");
 // low: one line per terminal observation, retirement, carry-over decision or Redis removal.
 //
 // Actions:
-//   terminal.observed   lifecycle evidence that an event finished (counts toward confirmation)
+//   terminal.observed   lifecycle evidence that an event finished (counts toward confirmation;
+//                       repeats after confirmation are not written)
+//   terminal.cleared    a source that reported an event finished reported it running again
 //   terminal.override   eventSync closes an event the vendor still reports as not game-over
 //   retired             socket game-over on a primary market retired the event in the database
 //   redis.removed       event payload, score or active-match entry actually deleted from Redis
@@ -28,7 +30,7 @@ function getLogger() {
     filename: "event-lifecycle-%DATE%.jsonl",
     datePattern: "YYYY-MM-DD",
     maxSize: process.env.EVENT_AUDIT_LOG_MAX_SIZE || "50m",
-    maxFiles: process.env.EVENT_AUDIT_LOG_MAX_FILES || "30d",
+    maxFiles: process.env.EVENT_AUDIT_LOG_MAX_FILES || "14d",
     zippedArchive: false,
   });
   instance = winston.createLogger({

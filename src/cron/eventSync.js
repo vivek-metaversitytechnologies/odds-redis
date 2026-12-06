@@ -372,6 +372,8 @@ async function syncEvents() {
       0,
     );
     const listedEvents = eventRows(responses);
+    // The vendor's own event objects, kept as received for the lifecycle audit.
+    const vendorEvents = new Map(responses.flatMap(vendorRows).map((item) => [Number(item?.id), item]));
     const carried = await carriedOverEvents(listedEvents, successfulSportIds);
     const events = [...listedEvents, ...carried];
     // Market lifecycle is more specific than the event feed. Some completed
@@ -386,7 +388,14 @@ async function syncEvents() {
         eventId: event.eventId,
         source: "event-feed",
         terminal: event.gameOver,
-        evidence: event.gameOver ? { eventGameOver: true } : null,
+        // The full vendor body only where it is worth showing the vendor: a game-over while a
+        // primary market is still open, or the report that broke such a streak. A finished
+        // match keeps reporting game-over every minute, so it logs just the flag.
+        evidence: event.gameOver
+          ? openPrimaryIds.has(event.eventId)
+            ? { eventGameOver: true, vendor: vendorEvents.get(event.eventId) ?? null }
+            : { eventGameOver: true }
+          : { vendor: vendorEvents.get(event.eventId) ?? null },
         required: openPrimaryIds.has(event.eventId) ? OPEN_PRIMARY_FEED_CONFIRMATIONS : undefined,
       });
       if (decision.confirmed) confirmedVendorTerminalIds.add(event.eventId);
@@ -410,6 +419,7 @@ async function syncEvents() {
         reason: terminalEventIds.has(event.eventId) ? "primary-markets-retired" : "lifecycle-confirmed",
         vendorInPlay: event.inPlay,
         dryRun: terminalDryRun,
+        vendor: vendorEvents.get(event.eventId) ?? null,
       });
     }
     // Populate the public read cache before MySQL writes. Database lock or storage
