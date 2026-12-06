@@ -41,19 +41,20 @@ const PRIMARY = "MIRROR_DB";
 
 // Rows a client database must never hold, per database name: [table, condition on alias t].
 const FOOTBALL_TENNIS = "t.sportid IN ('1','2')";
-const MATCH_ODDS = "TRIM(t.marketname)='Match Odds' AND t.marketid NOT LIKE '%-BM2'";
+// Match Odds, and every Bookmaker2 market (its ids end in -BM2, whatever its name).
+const MATCH_ODDS_BM2 = "TRIM(t.marketname)='Match Odds' OR t.marketid LIKE '%-BM2'";
 const EXCLUSIONS = {
-  // testant: cricket only, and no Match Odds.
+  // testant: cricket only, without Match Odds or Bookmaker2.
   testant: [
     ["t_event", FOOTBALL_TENNIS],
     ["t_series", FOOTBALL_TENNIS],
-    ["t_market", `${FOOTBALL_TENNIS} OR (${MATCH_ODDS})`],
+    ["t_market", `${FOOTBALL_TENNIS} OR ${MATCH_ODDS_BM2}`],
     // Runners of excluded markets, which are gone by now.
     ["t_selectionid", "NOT EXISTS (SELECT 1 FROM t_market m WHERE m.marketid=t.marketid)"],
     ["t_matchfancy", FOOTBALL_TENNIS],
     ["t_fancyresult", FOOTBALL_TENNIS],
-    ["t_matchresult", `${FOOTBALL_TENNIS} OR (${MATCH_ODDS})`],
-    ["t_matchabondendtie", `${FOOTBALL_TENNIS} OR (${MATCH_ODDS})`],
+    ["t_matchresult", `${FOOTBALL_TENNIS} OR ${MATCH_ODDS_BM2}`],
+    ["t_matchabondendtie", `${FOOTBALL_TENNIS} OR ${MATCH_ODDS_BM2}`],
   ],
 };
 

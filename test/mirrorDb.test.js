@@ -370,7 +370,7 @@ test("extra databases share the MIRROR_DB connection and never repeat top6060", 
   assert.deepEqual(mirror.mirrorTargets(), [], "extras follow MIRROR_DB_ENABLED");
 });
 
-test("testant drops football, tennis and Match Odds rows inside the applying transaction", async (t) => {
+test("testant drops football, tennis, Match Odds and Bookmaker2 rows inside the applying transaction", async (t) => {
   withTestant(t);
   const client = fakeRedis();
   t.mock.method(redis, "getRedisClient", async () => client);
@@ -419,7 +419,7 @@ test("testant drops football, tennis and Match Odds rows inside the applying tra
   assert.ok(deletes.every((sql) => sql.endsWith("[0]")));
   assert.match(
     deletes[2],
-    /sportid IN \('1','2'\) OR \(TRIM\(t\.marketname\)='Match Odds' AND t\.marketid NOT LIKE '%-BM2'\)/,
+    /\(t\.sportid IN \('1','2'\) OR TRIM\(t\.marketname\)='Match Odds' OR t\.marketid LIKE '%-BM2'\)/,
   );
   assert.equal((await mirror.getMirrorStatus("testant")).excluded, 2);
   assert.ok(
