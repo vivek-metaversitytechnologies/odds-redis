@@ -3,6 +3,11 @@ const redis = require("../config/redis");
 const providerSocket = require("./websocketService");
 const logger = require("../utils/logger");
 const { validSession } = require("../middleware/adminAuth");
+const { antEventPayload } = require("../routes/antPublicRoutes");
+
+// The ant client and admin connect here: the same events as the default namespace, filtered as
+// their /ant REST feed is (cricket only, without Match Odds or Bookmaker2).
+const ANT = "/ant";
 
 let io;
 
@@ -33,37 +38,52 @@ function adminSocketAuthorized(socket) {
   );
 }
 
+// subscribe:event for one namespace; shape filters each payload that namespace's clients receive.
+function handleEventSubscriptions(client, shape) {
+  client.on("subscribe:event", async (eventId, acknowledge = () => {}) => {
+    if (!validEventId(eventId)) return acknowledge({ status: "error", message: "Invalid event ID" });
+    const room = `event:${eventId}`;
+    await client.join(room);
+    try {
+      const [snapshot, score] = await Promise.all([redis.getEventSnapshot(eventId), redis.getScore(eventId)]);
+      const shaped = shape(snapshot);
+      const stale = Object.values(shaped).every((items) => !Array.isArray(items) || items.length === 0);
+      acknowledge({
+        status: "ok",
+        eventId: String(eventId),
+        snapshot: shaped,
+        score,
+        snapshotAt: new Date().toISOString(),
+        stale,
+      });
+    } catch (error) {
+      acknowledge({ status: "error", message: error.message });
+    }
+  });
+  client.on("unsubscribe:event", (eventId) => {
+    if (validEventId(eventId)) void client.leave(`event:${eventId}`);
+  });
+}
+
+// The ant namespace only builds its filtered copy when an ant client is watching the event.
+function emitToEvent(eventId, name, build) {
+  const room = `event:${eventId}`;
+  io.to(room).emit(
+    name,
+    build((payload) => payload),
+  );
+  const ant = io.of(ANT);
+  if (ant.adapter.rooms.has(room)) ant.to(room).emit(name, build(antEventPayload));
+}
+
 function attachFrontendSocket(server) {
   io = new Server(server, {
     path: process.env.FRONTEND_SOCKET_PATH || "/socket.io",
     cors: { origin: allowedOrigins(), credentials: true },
   });
+  io.of(ANT).on("connection", (client) => handleEventSubscriptions(client, antEventPayload));
   io.on("connection", (client) => {
-    client.on("subscribe:event", async (eventId, acknowledge = () => {}) => {
-      if (!validEventId(eventId)) return acknowledge({ status: "error", message: "Invalid event ID" });
-      const room = `event:${eventId}`;
-      await client.join(room);
-      try {
-        const [snapshot, score] = await Promise.all([
-          redis.getEventSnapshot(eventId),
-          redis.getScore(eventId),
-        ]);
-        const stale = Object.values(snapshot).every((items) => !Array.isArray(items) || items.length === 0);
-        acknowledge({
-          status: "ok",
-          eventId: String(eventId),
-          snapshot,
-          score,
-          snapshotAt: new Date().toISOString(),
-          stale,
-        });
-      } catch (error) {
-        acknowledge({ status: "error", message: error.message });
-      }
-    });
-    client.on("unsubscribe:event", (eventId) => {
-      if (validEventId(eventId)) void client.leave(`event:${eventId}`);
-    });
+    handleEventSubscriptions(client, (payload) => payload);
     client.on("subscribe:admin:market", async (marketId, acknowledge = () => {}) => {
       if (!adminSocketAuthorized(client)) return acknowledge({ status: "error", message: "Unauthorized" });
       const normalized = String(marketId || "").trim();
@@ -77,20 +97,21 @@ function attachFrontendSocket(server) {
     });
   });
   providerSocket.setTickPublisher((eventId, payload, receivedAtMs) => {
-    if (eventId != null)
-      io.to(`event:${eventId}`).emit("tick", {
-        eventId: String(eventId),
-        data: redis.frontendEventPayload(payload),
-        receivedAt: new Date(receivedAtMs || Date.now()).toISOString(),
-      });
+    if (eventId == null) return;
+    const data = redis.frontendEventPayload(payload);
+    emitToEvent(eventId, "tick", (shape) => ({
+      eventId: String(eventId),
+      data: shape(data),
+      receivedAt: new Date(receivedAtMs || Date.now()).toISOString(),
+    }));
   });
   providerSocket.setScorePublisher((eventId, payload, receivedAtMs) => {
-    if (eventId != null)
-      io.to(`event:${eventId}`).emit("score", {
-        eventId: String(eventId),
-        data: payload,
-        receivedAt: new Date(receivedAtMs || Date.now()).toISOString(),
-      });
+    if (eventId == null) return;
+    emitToEvent(eventId, "score", () => ({
+      eventId: String(eventId),
+      data: payload,
+      receivedAt: new Date(receivedAtMs || Date.now()).toISOString(),
+    }));
   });
   providerSocket.setRawTickPublisher((tick, receivedAtMs) => {
     const marketId = String(tick?.mid || "").trim();
@@ -109,22 +130,22 @@ function attachFrontendSocket(server) {
 async function publishEventSnapshot(eventId) {
   if (!io || !validEventId(eventId)) return false;
   const snapshot = await redis.getEventSnapshot(eventId);
-  io.to(`event:${eventId}`).emit("tick", {
+  emitToEvent(eventId, "tick", (shape) => ({
     eventId: String(eventId),
-    data: snapshot,
+    data: shape(snapshot),
     receivedAt: new Date().toISOString(),
     snapshot: true,
-  });
+  }));
   return true;
 }
 
 function publishEventRemoved(eventId, reason = "inactive") {
   if (!io || !validEventId(eventId)) return false;
-  io.to(`event:${eventId}`).emit("event:removed", {
+  emitToEvent(eventId, "event:removed", () => ({
     eventId: String(eventId),
     reason,
     removedAt: new Date().toISOString(),
-  });
+  }));
   return true;
 }
 
