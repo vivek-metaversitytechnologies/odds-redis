@@ -86,8 +86,9 @@ function floorMatchOddsEverywhere(eventId, marketId, maxBet) {
 }
 
 async function closeTop6060Cache() {
-  for (const entry of clients.values()) if (entry.client?.isOpen) await entry.client.quit();
+  const open = [...clients.values()].map((entry) => entry.client).filter((client) => client?.isOpen);
   clients.clear();
+  await Promise.allSettled(open.map((client) => client.quit()));
 }
 
 module.exports = {

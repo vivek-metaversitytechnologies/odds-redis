@@ -24,6 +24,7 @@ const { closeMarketLimitsLog } = require("./utils/marketLimitsFileLogger");
 const { closeBallByBallLog } = require("./utils/ballByBallFileLogger");
 const { closeMarketTrace } = require("./utils/marketTrace");
 const { closeBetPauseCache } = require("./services/betPauseCacheService");
+const { closeTop6060Cache } = require("./services/top6060SettingsCache");
 const cronConfig = require("./config/cron");
 const { closeProviderRequests } = require("./services/providerApi");
 const providerMetrics = require("./services/providerMetrics");
@@ -132,6 +133,8 @@ async function startServer() {
       await closeMirror();
       await closeRedis();
       await closeBetPauseCache();
+      // Client settings Redis connections otherwise keep the event loop alive until PM2 SIGKILLs.
+      await closeTop6060Cache();
       await closeProviderLog();
       await require("./services/marketSettingsService").stopRetries();
       await closeMarketLimitsLog();
@@ -164,6 +167,7 @@ if (require.main === module) {
     await Promise.allSettled([
       closeRedis(),
       closeBetPauseCache(),
+      closeTop6060Cache(),
       closeSourceDb().then(closeMirror),
       closeProviderLog(),
       closeMarketLimitsLog(),

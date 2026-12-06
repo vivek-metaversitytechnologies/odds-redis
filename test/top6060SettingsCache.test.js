@@ -89,3 +89,20 @@ test("an extra database's backend Redis is read from MIRROR_SETTINGS_REDIS_URLS"
   assert.equal(settingsRedisUrl("missing"), null);
   assert.match(settingsRedisUrl("MIRROR_DB"), /mutual-brown-frame/);
 });
+
+test("closing quits every open client so shutdown is not held open, even if one quit fails", async () => {
+  const quit = [];
+  const client = (name, fails = false) => ({
+    isOpen: true,
+    quit: async () => {
+      quit.push(name);
+      if (fails) throw new Error("socket closed");
+    },
+  });
+  cache.__testing__.setClient(client("top6060", true));
+  cache.__testing__.setClient(client("testant"), "testant");
+  await cache.closeTop6060Cache();
+  assert.deepEqual(quit.sort(), ["testant", "top6060"]);
+  await cache.closeTop6060Cache();
+  assert.equal(quit.length, 2, "closed clients are forgotten");
+});
