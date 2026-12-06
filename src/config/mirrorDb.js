@@ -39,7 +39,25 @@ const APPLY_QUERY_BYTES = 1024 * 1024;
 
 const PRIMARY = "MIRROR_DB";
 
-// Rows a client database must never hold, per database name: [table, condition on alias t].
+// Rows a client database must never hold, per database name. ROW_FILTERS keep them out of its
+// outbox; EXCLUSIONS ([table, condition on alias t]) delete any that still arrive, e.g. through the
+// one-row INSERT ... SELECT result statements, which are not filtered.
+const footballTennis = (row) => ["1", "2"].includes(String(row.sportid));
+const matchOddsOrBm2 = (row) =>
+  String(row.marketname ?? "").trim().toLowerCase() === "match odds" || /-BM2$/i.test(String(row.marketid ?? ""));
+const ROW_FILTERS = {
+  testant: {
+    t_event: footballTennis,
+    t_series: footballTennis,
+    t_matchfancy: footballTennis,
+    t_market: (row) => footballTennis(row) || matchOddsOrBm2(row),
+    // Runner rows carry no sport or name: their market's exclusion is remembered when it is filtered.
+    t_selectionid: (row, excludedMarkets) => matchOddsOrBm2(row) || excludedMarkets.has(String(row.marketid)),
+  },
+};
+const EXCLUDED_MARKETS_LIMIT = 100000;
+const BULK_INSERT = /^\s*INSERT\s+INTO\s+`?(\w+)`?\s*\(([^)]*)\)\s*VALUES\s*\?/i;
+
 const FOOTBALL_TENNIS = "t.sportid IN ('1','2')";
 // Match Odds, and every Bookmaker2 market (its ids end in -BM2, whatever its name).
 const MATCH_ODDS_BM2 = "TRIM(t.marketname)='Match Odds' OR t.marketid LIKE '%-BM2'";
@@ -71,6 +89,7 @@ function target(prefix) {
       lockToken: undefined,
       // false until the first batch has swept every row, not just the batch's own, for exclusions.
       swept: false,
+      excludedMarkets: new Set(),
       stats: {
         recorded: 0,
         applied: 0,
@@ -79,6 +98,7 @@ function target(prefix) {
         lost: 0,
         refused: 0,
         excluded: 0,
+        withheld: 0,
         lastAppliedAt: null,
         lastError: null,
         lastErrorAt: null,
@@ -159,11 +179,15 @@ function formatStatement(sql, values) {
   return format(text, values ?? (typeof sql === "object" ? sql.values : undefined));
 }
 
-// Queues the statements on every enabled client database, or on `prefixes` alone.
+// Queues the statements on every enabled client database, or on `prefixes` alone. A statement is
+// SQL text, or a function giving each database its own text (null: nothing to send it).
 function record(statements, prefixes = mirrorTargets()) {
   if (!statements.length) return;
-  const entry = JSON.stringify({ at: new Date().toISOString(), sql: statements });
+  const at = new Date().toISOString();
   for (const prefix of prefixes) {
+    const sql = statements.map((statement) => (typeof statement === "function" ? statement(prefix) : statement));
+    if (!sql.some(Boolean)) continue;
+    const entry = JSON.stringify({ at, sql: sql.filter(Boolean) });
     const { stats } = target(prefix);
     stats.recorded += 1;
     recording = recording
@@ -231,8 +255,40 @@ function capture(state, sql, values) {
   if (!isWrite(sql)) return;
   const statement = formatStatement(sql, values);
   if (!statement) return;
-  if (state.inTransaction) state.buffer.push(statement);
-  else record([statement]);
+  const item = perDatabase(sql, values ?? (typeof sql === "object" ? sql.values : undefined), statement);
+  if (state.inTransaction) state.buffer.push(item);
+  else record([item]);
+}
+
+// A bulk upsert (INSERT INTO t (cols) VALUES ?) on a table a client database filters becomes a
+// function giving that database only the rows it may hold; everything else is sent as is.
+function perDatabase(sql, values, statement) {
+  const match = BULK_INSERT.exec(sqlText(sql));
+  const rows = values?.[0];
+  if (!match || !Array.isArray(rows)) return statement;
+  const table = match[1].toLowerCase();
+  if (!Object.values(ROW_FILTERS).some((filters) => filters[table])) return statement;
+  const columns = match[2].split(",").map((column) => column.trim().replace(/`/g, "").toLowerCase());
+  return (prefix) => {
+    const excluded = ROW_FILTERS[databaseName(prefix)]?.[table];
+    if (!excluded) return statement;
+    const state = target(prefix);
+    const kept = rows.filter((values) => {
+      const row = Object.fromEntries(columns.map((column, index) => [column, values[index]]));
+      if (!excluded(row, state.excludedMarkets)) return true;
+      if (table === "t_market") rememberExcludedMarket(state.excludedMarkets, String(row.marketid));
+      return false;
+    });
+    state.stats.withheld += rows.length - kept.length;
+    if (kept.length === rows.length) return statement;
+    return kept.length ? format(sqlText(sql), [kept, ...values.slice(1)]) : null;
+  };
+}
+
+function rememberExcludedMarket(markets, marketId) {
+  markets.delete(marketId);
+  markets.add(marketId);
+  if (markets.size > EXCLUDED_MARKETS_LIMIT) markets.delete(markets.values().next().value);
 }
 
 function wrapConnection(connection) {

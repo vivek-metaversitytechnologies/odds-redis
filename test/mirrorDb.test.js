@@ -440,3 +440,51 @@ test("testant drops football, tennis, Match Odds and Bookmaker2 rows inside the 
   );
   assert.equal(second.at(-1), "COMMIT");
 });
+
+test("testant's outbox never receives the rows it excludes; top6060 still gets them all", async (t) => {
+  withTestant(t);
+  const client = fakeRedis();
+  t.mock.method(redis, "getRedisClient", async () => client);
+  const pool = mirror.wrapPool(fakeSource([]));
+  const connection = await pool.getConnection();
+  const markets = [
+    ["1.1", "4", "Bookmaker"],
+    ["1.2", "4", " match odds "],
+    ["1.3", "1", "Over/Under 2.5 Goals"],
+    ["1.4-BM2", "4", "Bookmaker2"],
+  ];
+  await connection.beginTransaction();
+  await connection.query("INSERT INTO t_market\n (marketid,sportid,marketname) VALUES ? ON DUPLICATE KEY UPDATE x=1", [
+    markets,
+  ]);
+  await connection.query("INSERT INTO t_selectionid (marketid,selectionid) VALUES ?", [
+    [
+      ["1.1", 1],
+      ["1.2", 2],
+      ["1.3", 3],
+    ],
+  ]);
+  await connection.commit();
+  // Every row excluded: testant gets no entry at all.
+  await pool.query("INSERT INTO t_event (eventid,sportid) VALUES ?", [
+    [
+      ["7", "1"],
+      ["8", 2],
+    ],
+  ]);
+  // Statements that are not bulk upserts pass through for the delete backstop.
+  await pool.query("UPDATE t_market SET isactive=? WHERE marketid=?", [false, "1.3"]);
+  await mirror.flushRecording();
+
+  const sql = (key) => (client.lists.get(key) || []).map((raw) => JSON.parse(raw).sql);
+  assert.equal(sql(mirror.outboxKey()).length, 3);
+  assert.match(sql(mirror.outboxKey())[0][0], /'1\.4-BM2'/);
+  assert.deepEqual(sql(mirror.outboxKey("testant")), [
+    [
+      "INSERT INTO t_market\n (marketid,sportid,marketname) VALUES ('1.1', '4', 'Bookmaker') ON DUPLICATE KEY UPDATE x=1",
+      "INSERT INTO t_selectionid (marketid,selectionid) VALUES ('1.1', 1)",
+    ],
+    ["UPDATE t_market SET isactive=false WHERE marketid='1.3'"],
+  ]);
+  assert.equal((await mirror.getMirrorStatus("testant")).withheld, 7);
+});
