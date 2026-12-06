@@ -81,18 +81,22 @@ async function infrastructureChecks() {
   } catch (error) {
     checks.database = check("critical", "Database unavailable", { error: error.message });
   }
-  if (mirrorDb.mirrorEnabled()) checks.mirrorDatabase = await mirrorCheck(timeoutMs);
+  // top6060 keeps the `mirrorDatabase` name the admin card reads; other clients add their own.
+  for (const [index, prefix] of mirrorDb.mirrorTargets().entries()) {
+    const name = index === 0 && prefix === "MIRROR_DB" ? "mirrorDatabase" : `mirrorDatabase_${mirrorDb.databaseName(prefix)}`;
+    checks[name] = await mirrorCheck(prefix, timeoutMs);
+  }
   return checks;
 }
 
 // The mirror only follows the source database, so it is never critical: a mirror outage
 // queues writes in the outbox and must not trigger recovery of the writer.
-async function mirrorCheck(timeoutMs) {
+async function mirrorCheck(prefix, timeoutMs) {
   try {
     const started = Date.now();
-    await boundedTimeout(mirrorDb.getMirrorPool().query("SELECT 1"), timeoutMs, "Mirror database health check");
+    await boundedTimeout(mirrorDb.getMirrorPool(prefix).query("SELECT 1"), timeoutMs, "Mirror database health check");
     const latencyMs = Date.now() - started;
-    const status = await boundedTimeout(mirrorDb.getMirrorStatus(), timeoutMs, "Mirror outbox health check");
+    const status = await boundedTimeout(mirrorDb.getMirrorStatus(prefix), timeoutMs, "Mirror outbox health check");
     const lagMs = status.oldestQueuedAt ? Date.now() - Date.parse(status.oldestQueuedAt) : 0;
     const lagWarningMs = integer("MIRROR_LAG_WARNING_MS", 60000, { min: 5000 });
     const details = { latencyMs, lagMs, ...status };

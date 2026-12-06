@@ -1,45 +1,57 @@
-// The top6060 site's backend caches each market's limits in its own Redis as
-// `matchsettings:<eventId>:<marketId>` and reads max bet from there, not from the top6060
-// database. Match Odds max bet changes are copied into that cache with the mirror's floor.
-// Only keys the backend already created are changed; their other fields and TTL are kept.
+// A client site's backend (top6060 first) caches each market's limits in its own Redis as
+// `matchsettings:<eventId>:<marketId>` and reads max bet from there, not from its database.
+// Match Odds max bet changes are copied into that cache with the mirror's floor. Only keys the
+// backend already created are changed; their other fields and TTL are kept. Each client database
+// names its backend's Redis with <PREFIX>_SETTINGS_REDIS_URL; top6060 defaults to the one below.
 const { createClient } = require("redis");
 const logger = require("../utils/logger");
 const { MIRROR_MIN_MAX_BET } = require("../utils/marketLimits");
-const { mirrorEnabled } = require("../config/mirrorDb");
+const mirrorDb = require("../config/mirrorDb");
 
 const TOP6060_REDIS_URL =
   "redis://default:J8IlyWVg6tL7IIQP876173vX9VPxRn5p@mutual-brown-frame-35964.db.redis.io:14000";
 
-let client;
-let connecting;
+// Per client database prefix: { client, connecting }.
+const clients = new Map();
 
-async function getClient() {
-  if (client?.isOpen) return client;
-  if (connecting) return connecting;
-  // Only a process that mirrors to top6060 (prod) may touch its live cache; local runs never do.
-  if (!mirrorEnabled()) return null;
-  client = createClient({
-    url: TOP6060_REDIS_URL,
+function settingsRedisUrl(prefix) {
+  return process.env[`${prefix}_SETTINGS_REDIS_URL`] || (prefix === "MIRROR_DB" ? TOP6060_REDIS_URL : null);
+}
+
+async function getClient(prefix = "MIRROR_DB") {
+  const entry = clients.get(prefix) || {};
+  clients.set(prefix, entry);
+  if (entry.client?.isOpen) return entry.client;
+  if (entry.connecting) return entry.connecting;
+  // Only a process that mirrors to this client (prod) may touch its live cache; local runs never do.
+  if (!mirrorDb.mirrorTargets().includes(prefix)) return null;
+  const url = settingsRedisUrl(prefix);
+  if (!url) return null;
+  const client = createClient({
+    url,
     socket: { connectTimeout: Number(process.env.REDIS_TIMEOUT_MS || 15000) },
   });
-  client.on("error", (error) => logger.error("[Top6060Redis] client error", { error: error.message }));
-  connecting = client
+  entry.client = client;
+  client.on("error", (error) =>
+    logger.error("[ClientSettingsRedis] client error", { prefix, error: error.message }),
+  );
+  entry.connecting = client
     .connect()
     .then(() => client)
     .catch((error) => {
-      logger.error("[Top6060Redis] connection failed", { error: error.message });
-      client = undefined;
+      logger.error("[ClientSettingsRedis] connection failed", { prefix, error: error.message });
+      entry.client = undefined;
       return null;
     })
     .finally(() => {
-      connecting = undefined;
+      entry.connecting = undefined;
     });
-  return connecting;
+  return entry.connecting;
 }
 
 // Returns the new max bet when the key was changed, otherwise null.
-async function floorMatchOdds(eventId, marketId, maxBet) {
-  const redis = await getClient();
+async function floorMatchOdds(eventId, marketId, maxBet, prefix = "MIRROR_DB") {
+  const redis = await getClient(prefix);
   if (!redis) return null;
   const key = `matchsettings:${eventId}:${marketId}`;
   const raw = await redis.get(key);
@@ -51,18 +63,35 @@ async function floorMatchOdds(eventId, marketId, maxBet) {
   return floored;
 }
 
+// Floors the cached value in every client backend's Redis; a failure is logged per client.
+function floorMatchOddsEverywhere(eventId, marketId, maxBet) {
+  return Promise.all(
+    mirrorDb.mirrorTargets().map((prefix) =>
+      floorMatchOdds(eventId, marketId, maxBet, prefix).catch((error) =>
+        logger.error("[ClientSettingsRedis] match settings update failed", {
+          prefix,
+          eventId,
+          marketId,
+          error: error.message,
+        }),
+      ),
+    ),
+  );
+}
+
 async function closeTop6060Cache() {
-  if (client?.isOpen) await client.quit();
-  client = undefined;
+  for (const entry of clients.values()) if (entry.client?.isOpen) await entry.client.quit();
+  clients.clear();
 }
 
 module.exports = {
   getClient,
   floorMatchOdds,
+  floorMatchOddsEverywhere,
   closeTop6060Cache,
   __testing__: {
-    setClient(value) {
-      client = value;
+    setClient(value, prefix = "MIRROR_DB") {
+      clients.set(prefix, { client: value });
     },
   },
 };

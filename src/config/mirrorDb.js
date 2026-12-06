@@ -1,8 +1,10 @@
-// Mirror database: every write committed to the source database is replayed on a second
-// database of the same schema. The source database stays authoritative for every read and
+// Mirror databases: every write committed to the source database is replayed on each client
+// database (top6060 through MIRROR_DB_*, more through MIRROR_EXTRA_DBS) of the same tables. The source database stays authoritative for every read and
 // decision; the mirror only follows. Committed statements are formatted to plain SQL and
 // appended to a Redis outbox, and a single worker applies them to the mirror in order, so a
 // mirror outage never blocks or fails a source write — its statements wait in the outbox.
+// Each client database has its own outbox, worker, lock and counters, so one client's outage
+// never delays another.
 const crypto = require("node:crypto");
 const mysql = require("mysql2/promise");
 const { format } = require("mysql2");
@@ -35,41 +37,71 @@ const DATA_ERRORS = new Set([
 const DEAD_LETTER_LIMIT = 1000;
 const APPLY_QUERY_BYTES = 1024 * 1024;
 
-let pool;
+const PRIMARY = "MIRROR_DB";
+
 let recording = Promise.resolve();
-let timer;
-let workerRunning = false;
-let lockToken;
-const stats = {
-  recorded: 0,
-  applied: 0,
-  deadLettered: 0,
-  dropped: 0,
-  lost: 0,
-  refused: 0,
-  lastAppliedAt: null,
-  lastError: null,
-  lastErrorAt: null,
-};
+const targets = new Map();
+
+// Per-database runtime state, keyed by env prefix (MIRROR_DB, TESTANT_DB, ...).
+function target(prefix) {
+  if (!targets.has(prefix)) {
+    targets.set(prefix, {
+      pool: undefined,
+      timer: undefined,
+      running: false,
+      lockToken: undefined,
+      stats: {
+        recorded: 0,
+        applied: 0,
+        deadLettered: 0,
+        dropped: 0,
+        lost: 0,
+        refused: 0,
+        lastAppliedAt: null,
+        lastError: null,
+        lastErrorAt: null,
+      },
+    });
+  }
+  return targets.get(prefix);
+}
+
+// Env prefixes of the enabled client databases, top6060 (MIRROR_DB) first.
+function mirrorTargets() {
+  const extra = String(process.env.MIRROR_EXTRA_DBS || "")
+    .split(",")
+    .map((prefix) => prefix.trim())
+    .filter(Boolean);
+  return [...new Set([PRIMARY, ...extra])].filter(
+    (prefix) => boolean(`${prefix}_ENABLED`, false) && Boolean(process.env[`${prefix}_HOST`]),
+  );
+}
 
 function mirrorEnabled() {
-  return boolean("MIRROR_DB_ENABLED", false) && Boolean(process.env.MIRROR_DB_HOST);
+  return mirrorTargets().length > 0;
 }
 
-function outboxKey() {
-  return process.env.MIRROR_OUTBOX_KEY || `Mirror-Outbox-Rs:${process.env.MIRROR_DB_DATABASE || "mirror"}`;
+function databaseName(prefix = PRIMARY) {
+  return process.env[`${prefix}_DATABASE`];
 }
 
-function getMirrorPool() {
-  if (pool) return pool;
-  pool = mysql.createPool({
-    host: process.env.MIRROR_DB_HOST,
-    port: Number(process.env.MIRROR_DB_PORT || 3306),
-    user: process.env.MIRROR_DB_USERNAME,
-    password: process.env.MIRROR_DB_PASSWORD,
-    database: process.env.MIRROR_DB_DATABASE,
+// top6060 keeps MIRROR_OUTBOX_KEY, which prod pins to its pre-rename queue.
+function outboxKey(prefix = PRIMARY) {
+  const pinned = process.env[prefix === PRIMARY ? "MIRROR_OUTBOX_KEY" : `${prefix}_OUTBOX_KEY`];
+  return pinned || `Mirror-Outbox-Rs:${databaseName(prefix) || "mirror"}`;
+}
+
+function getMirrorPool(prefix = PRIMARY) {
+  const state = target(prefix);
+  if (state.pool) return state.pool;
+  state.pool = mysql.createPool({
+    host: process.env[`${prefix}_HOST`],
+    port: Number(process.env[`${prefix}_PORT`] || 3306),
+    user: process.env[`${prefix}_USERNAME`],
+    password: process.env[`${prefix}_PASSWORD`],
+    database: databaseName(prefix),
     waitForConnections: true,
-    connectionLimit: Number(process.env.MIRROR_DB_CONNECTION_LIMIT || 4),
+    connectionLimit: Number(process.env[`${prefix}_CONNECTION_LIMIT`] || 4),
     queueLimit: 0,
     // Outbox statements are already formatted and escaped; batching them into one query saves
     // a network round trip per statement to the remote mirror.
@@ -77,9 +109,9 @@ function getMirrorPool() {
     dateStrings: true,
     typeCast: mysqlTypeCast,
     // A mirror reached over the internet (e.g. Azure Database for MySQL) should be encrypted.
-    ...mysqlSsl("MIRROR_DB"),
+    ...mysqlSsl(prefix),
   });
-  return pool;
+  return state.pool;
 }
 
 function sqlText(sql) {
@@ -96,7 +128,7 @@ function isWrite(sql) {
 function formatStatement(sql, values) {
   const text = sqlText(sql);
   if (PRIMARY_KEY_PREDICATE.test(text)) {
-    stats.refused += 1;
+    for (const prefix of mirrorTargets()) target(prefix).stats.refused += 1;
     logger.error("[Mirror] statement filters on the source auto-increment id and was not mirrored", {
       sql: text.slice(0, 300),
     });
@@ -105,42 +137,48 @@ function formatStatement(sql, values) {
   return format(text, values ?? (typeof sql === "object" ? sql.values : undefined));
 }
 
-function record(statements) {
+// Queues the statements on every enabled client database, or on `prefixes` alone.
+function record(statements, prefixes = mirrorTargets()) {
   if (!statements.length) return;
-  stats.recorded += 1;
   const entry = JSON.stringify({ at: new Date().toISOString(), sql: statements });
-  recording = recording
-    .then(() => pushEntry(entry))
-    .catch((error) => {
-      stats.lost += 1;
-      stats.lastError = `outbox write failed: ${error.message}`;
-      stats.lastErrorAt = new Date().toISOString();
-      logger.error("[Mirror] outbox write failed; the mirror misses this write", {
-        error: error.message,
-        statements: statements.length,
+  for (const prefix of prefixes) {
+    const { stats } = target(prefix);
+    stats.recorded += 1;
+    recording = recording
+      .then(() => pushEntry(prefix, entry))
+      .catch((error) => {
+        stats.lost += 1;
+        stats.lastError = `outbox write failed: ${error.message}`;
+        stats.lastErrorAt = new Date().toISOString();
+        logger.error("[Mirror] outbox write failed; the mirror misses this write", {
+          database: databaseName(prefix),
+          error: error.message,
+          statements: statements.length,
+        });
       });
-    });
+  }
 }
 
-async function pushEntry(entry) {
+async function pushEntry(prefix, entry) {
   const redis = await require("./redis").getRedisClient();
   if (!redis?.isOpen) throw new Error("Redis unavailable");
-  const key = outboxKey();
+  const { stats } = target(prefix);
+  const key = outboxKey(prefix);
   const max = integer("MIRROR_OUTBOX_MAX_ENTRIES", 200000, { min: 1000 });
   const length = await redis.rPush(key, entry);
   if (length > max) {
     await redis.lTrim(key, -max, -1);
     stats.dropped += length - max;
-    logger.error("[Mirror] outbox full; oldest entries dropped", { dropped: length - max, max });
+    logger.error("[Mirror] outbox full; oldest entries dropped", { key, dropped: length - max, max });
     return;
   }
-  await capOutboxBytes(redis, key, length);
+  await capOutboxBytes(redis, key, length, stats);
 }
 
 // The outbox shares Redis with the live odds data. Unbounded during a mirror outage, it filled
 // the instance, Redis evicted the odds keys and refused every write. Kept under a byte budget,
 // an outage costs the mirror its oldest writes instead.
-async function capOutboxBytes(redis, key, length) {
+async function capOutboxBytes(redis, key, length, stats) {
   const maxBytes = integer("MIRROR_OUTBOX_MAX_BYTES", 5 * 1024 * 1024, { min: 0 });
   if (!maxBytes) return;
   let bytes;
@@ -155,7 +193,12 @@ async function capOutboxBytes(redis, key, length) {
   if (dropped <= 0) return;
   await redis.lTrim(key, dropped, -1);
   stats.dropped += dropped;
-  logger.error("[Mirror] outbox over its byte budget; oldest entries dropped", { dropped, bytes, maxBytes });
+  logger.error("[Mirror] outbox over its byte budget; oldest entries dropped", {
+    key,
+    dropped,
+    bytes,
+    maxBytes,
+  });
 }
 
 function capture(state, sql, values) {
@@ -264,10 +307,11 @@ async function queryWithMirror(connection, sql, params, mirrorSql, mirrorParams)
   return result;
 }
 
-// Queues a statement for the mirror alone, to restore rows the source already holds but the
-// mirror never received (written before mirroring began, or an outbox entry that was lost).
-function queueForMirror(sql, values) {
-  record([format(sql, values)]);
+// Queues a statement for the mirrors alone (or for the one named by `prefix`), to restore rows
+// the source already holds but a mirror never received (written before mirroring began, or an
+// outbox entry that was lost).
+function queueForMirror(sql, values, prefix) {
+  record([format(sql, values)], prefix ? [prefix] : undefined);
 }
 
 // Runs a write on the source only, for source-only tables the mirror schema does not have. A
@@ -305,8 +349,8 @@ function statementQueries(statements) {
 }
 
 // Entries are applied in one transaction, so a failure leaves none of them on the mirror.
-async function applyEntries(entries) {
-  const connection = await getMirrorPool().getConnection();
+async function applyEntries(prefix, entries) {
+  const connection = await getMirrorPool(prefix).getConnection();
   try {
     await connection.beginTransaction();
     try {
@@ -323,25 +367,28 @@ async function applyEntries(entries) {
 
 // A single worker must own the outbox: a second process popping entries could skip one
 // that was never applied (e.g. two processes overlapping during a PM2 restart).
-async function holdLock(redis) {
-  const key = `${outboxKey()}:lock`;
+async function holdLock(redis, prefix) {
+  const state = target(prefix);
+  const key = `${outboxKey(prefix)}:lock`;
   const ttl = integer("MIRROR_LOCK_TTL_MS", 30000, { min: 5000 });
-  lockToken ||= crypto.randomUUID();
-  if ((await redis.get(key)) === lockToken) {
+  state.lockToken ||= crypto.randomUUID();
+  if ((await redis.get(key)) === state.lockToken) {
     await redis.pExpire(key, ttl);
     return true;
   }
-  return (await redis.set(key, lockToken, { NX: true, PX: ttl })) === "OK";
+  return (await redis.set(key, state.lockToken, { NX: true, PX: ttl })) === "OK";
 }
 
-async function drainOutbox() {
+async function drainOutbox(prefix = PRIMARY) {
   const redis = await require("./redis").getRedisClient();
   if (!redis?.isOpen) throw new Error("Redis unavailable");
-  if (!(await holdLock(redis))) return { applied: 0, more: false };
-  const key = outboxKey();
+  if (!(await holdLock(redis, prefix))) return { applied: 0, more: false };
+  const state = target(prefix);
+  const { stats } = state;
+  const key = outboxKey(prefix);
   const batch = integer("MIRROR_APPLY_BATCH", 200, { min: 1 });
   let applied = 0;
-  while (applied < batch && workerRunning) {
+  while (applied < batch && state.running) {
     const raws = await redis.lRange(key, 0, batch - applied - 1);
     if (!raws.length) return { applied, more: false };
     const entries = raws.map((raw) => {
@@ -353,7 +400,7 @@ async function drainOutbox() {
     });
     if (entries.every(Boolean)) {
       try {
-        await applyEntries(entries);
+        await applyEntries(prefix, entries);
         stats.applied += entries.length;
         stats.lastAppliedAt = new Date().toISOString();
         await redis.lTrim(key, entries.length, -1);
@@ -365,26 +412,30 @@ async function drainOutbox() {
     }
     // An entry was rejected or unreadable: replay the batch one entry at a time so only that
     // entry is dead-lettered.
-    applied += await drainOneByOne(redis, key, raws.length);
+    applied += await drainOneByOne(redis, prefix, raws.length);
   }
   return { applied, more: true };
 }
 
-async function drainOneByOne(redis, key, count) {
+async function drainOneByOne(redis, prefix, count) {
+  const state = target(prefix);
+  const { stats } = state;
+  const key = outboxKey(prefix);
   let applied = 0;
-  while (applied < count && workerRunning) {
+  while (applied < count && state.running) {
     const raw = await redis.lIndex(key, 0);
     if (raw == null) return applied;
     let entry;
     try {
       entry = JSON.parse(raw);
-      await applyEntries([entry]);
+      await applyEntries(prefix, [entry]);
       stats.applied += 1;
       stats.lastAppliedAt = new Date().toISOString();
     } catch (error) {
       if (entry && !deadLetterable(error)) throw error;
       stats.deadLettered += 1;
       logger.error("[Mirror] statement rejected by the mirror; moved to dead letters", {
+        database: databaseName(prefix),
         error: error.message,
         code: error.code,
       });
@@ -404,16 +455,26 @@ async function drainOneByOne(redis, key, count) {
 }
 
 function startMirrorWorker() {
-  if (!mirrorEnabled() || workerRunning) return;
-  workerRunning = true;
+  const prefixes = mirrorTargets();
+  const keys = prefixes.map((prefix) => outboxKey(prefix));
+  // Two databases sharing an outbox would each pop the other's entries.
+  if (new Set(keys).size !== keys.length) throw new Error(`Mirror databases share an outbox key: ${keys.join(", ")}`);
+  for (const prefix of prefixes) startWorker(prefix);
+}
+
+function startWorker(prefix) {
+  const state = target(prefix);
+  if (state.running) return;
+  state.running = true;
+  const { stats } = state;
   const idleMs = integer("MIRROR_POLL_MS", 500, { min: 50 });
   const maxBackoffMs = integer("MIRROR_RETRY_MAX_MS", 30000, { min: 1000 });
   let backoffMs = 0;
   const loop = async () => {
-    if (!workerRunning) return;
+    if (!state.running) return;
     let delay = idleMs;
     try {
-      const { more } = await drainOutbox();
+      const { more } = await drainOutbox(prefix);
       backoffMs = 0;
       if (more) delay = 0;
     } catch (error) {
@@ -421,6 +482,7 @@ function startMirrorWorker() {
       delay = backoffMs;
       if (stats.lastError !== error.message) {
         logger.error("[Mirror] apply failed; retrying", {
+          database: databaseName(prefix),
           error: error.message,
           code: error.code,
           retryInMs: delay,
@@ -429,18 +491,18 @@ function startMirrorWorker() {
       stats.lastError = error.message;
       stats.lastErrorAt = new Date().toISOString();
     }
-    if (workerRunning) timer = setTimeout(() => void loop(), delay);
+    if (state.running) state.timer = setTimeout(() => void loop(), delay);
   };
-  logger.info("[Mirror] worker started", { database: process.env.MIRROR_DB_DATABASE, outbox: outboxKey() });
+  logger.info("[Mirror] worker started", { database: databaseName(prefix), outbox: outboxKey(prefix) });
   void loop();
 }
 
-async function getMirrorStatus() {
-  if (!mirrorEnabled()) return { enabled: false };
-  const status = { enabled: true, database: process.env.MIRROR_DB_DATABASE, ...stats };
+async function getMirrorStatus(prefix = PRIMARY) {
+  if (!mirrorTargets().includes(prefix)) return { enabled: false };
+  const status = { enabled: true, prefix, database: databaseName(prefix), ...target(prefix).stats };
   const redis = await require("./redis").getRedisClient();
   if (redis?.isOpen) {
-    const key = outboxKey();
+    const key = outboxKey(prefix);
     const [backlog, deadLetters, oldest] = await Promise.all([
       redis.lLen(key),
       redis.lLen(`${key}:dead`),
@@ -463,26 +525,32 @@ function flushRecording() {
 }
 
 async function closeMirror() {
-  workerRunning = false;
-  clearTimeout(timer);
-  await recording;
-  if (lockToken) {
-    try {
-      const redis = await require("./redis").getRedisClient();
-      const key = `${outboxKey()}:lock`;
-      if (redis?.isOpen && (await redis.get(key)) === lockToken) await redis.del(key);
-    } catch {
-      // The lock expires on its own.
-    }
+  for (const state of targets.values()) {
+    state.running = false;
+    clearTimeout(state.timer);
   }
-  if (!pool) return;
-  const current = pool;
-  pool = undefined;
-  await current.end();
+  await recording;
+  for (const [prefix, state] of targets) {
+    if (state.lockToken) {
+      try {
+        const redis = await require("./redis").getRedisClient();
+        const key = `${outboxKey(prefix)}:lock`;
+        if (redis?.isOpen && (await redis.get(key)) === state.lockToken) await redis.del(key);
+      } catch {
+        // The lock expires on its own.
+      }
+    }
+    if (!state.pool) continue;
+    const current = state.pool;
+    state.pool = undefined;
+    await current.end();
+  }
 }
 
 module.exports = {
   mirrorEnabled,
+  mirrorTargets,
+  databaseName,
   getMirrorPool,
   wrapPool,
   queryWithMirror,

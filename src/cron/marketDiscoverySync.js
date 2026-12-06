@@ -838,23 +838,42 @@ async function fetchAndStoreRunners(marketIds) {
 // the mirror (written before mirroring began, or a lost outbox entry) would leave the market
 // runnerless there for good. Such rows are re-queued from the source through the outbox.
 async function healMirrorRunners(marketIds) {
-  if (!mirrorDb.mirrorEnabled()) return 0;
+  let repaired = 0;
+  // Each client database is checked on its own; one being down must not skip the others.
+  for (const prefix of mirrorDb.mirrorTargets()) {
+    try {
+      repaired += await healTargetRunners(prefix, marketIds);
+    } catch (error) {
+      logger.warn("[MarketDiscovery] mirror runner check failed", { prefix, error: error.message });
+    }
+  }
+  return repaired;
+}
+
+async function healTargetRunners(prefix, marketIds) {
   const now = Date.now();
+  // Cache keys carry the prefix: a market confirmed in one client database says nothing of another.
+  const cacheKey = (marketId) => `${prefix}|${marketId}`;
   const candidates = runnerLookupMarketIds(marketIds).filter(
-    (marketId) => !mirrorRunnersConfirmed.has(marketId) && !((mirrorRunnerChecks.get(marketId) || 0) > now),
+    (marketId) =>
+      !mirrorRunnersConfirmed.has(cacheKey(marketId)) && !((mirrorRunnerChecks.get(cacheKey(marketId)) || 0) > now),
   );
   if (!candidates.length) return 0;
-  const [mirrorRows] = await mirrorDb.getMirrorPool().query(
+  const [mirrorRows] = await mirrorDb.getMirrorPool(prefix).query(
     `SELECT DISTINCT marketid FROM t_selectionid WHERE marketid IN (${candidates.map(() => "?").join(",")})`,
     candidates,
   );
   const inMirror = new Set(mirrorRows.map((row) => String(row.marketid)));
-  for (const marketId of inMirror) setBounded(mirrorRunnersConfirmed, marketId, true, DISCOVERY_CACHE_LIMIT);
+  for (const marketId of inMirror) {
+    setBounded(mirrorRunnersConfirmed, cacheKey(marketId), true, DISCOVERY_CACHE_LIMIT);
+  }
   const absent = candidates.filter((marketId) => !inMirror.has(marketId));
   if (!absent.length) return 0;
   // Re-checked after a cooldown, by when the queued rows have normally been applied.
   const cooldownMs = integer("MIRROR_RUNNER_CHECK_COOLDOWN_MS", 600000, { min: 60000 });
-  for (const marketId of absent) setBounded(mirrorRunnerChecks, marketId, now + cooldownMs, DISCOVERY_CACHE_LIMIT);
+  for (const marketId of absent) {
+    setBounded(mirrorRunnerChecks, cacheKey(marketId), now + cooldownMs, DISCOVERY_CACHE_LIMIT);
+  }
   const [rows] = await getSourcePool().query(
     `SELECT createdon,marketid,runner_name,selectionid,is_redis_updated FROM t_selectionid
       WHERE marketid IN (${absent.map(() => "?").join(",")}) ORDER BY id ASC`,
@@ -867,10 +886,12 @@ async function healMirrorRunners(marketIds) {
          (createdon,marketid,runner_name,selectionid,is_redis_updated) VALUES ?
        ON DUPLICATE KEY UPDATE runner_name=VALUES(runner_name)`,
       [batch.map((row) => [row.createdon, row.marketid, row.runner_name, row.selectionid, row.is_redis_updated])],
+      prefix,
     );
   }
   const repaired = [...new Set(rows.map((row) => String(row.marketid)))];
   logger.warn("[MarketDiscovery] queued source runners missing from the mirror", {
+    prefix,
     markets: repaired.length,
     runners: rows.length,
     sample: repaired.slice(0, 10),

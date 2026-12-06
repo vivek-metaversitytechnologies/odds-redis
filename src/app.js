@@ -87,23 +87,25 @@ function createApp() {
     adminAuth.requireAdminApi,
   );
   // Live outbox counters; the supervisor's mirrorDatabase check adds reachability and lag.
-  async function mirrorStatus() {
+  async function mirrorStatus(prefix) {
     let timeout;
     try {
       return await Promise.race([
-        mirrorDb.getMirrorStatus(),
+        mirrorDb.getMirrorStatus(prefix),
         new Promise((_, reject) => {
           timeout = setTimeout(() => reject(new Error("Mirror status timed out")), 2000);
         }),
       ]);
     } catch (error) {
-      return { enabled: true, error: error.message };
+      return { enabled: true, prefix, error: error.message };
     } finally {
       clearTimeout(timeout);
     }
   }
   app.get("/health", async (req, res) => {
-    const mirror = await mirrorStatus();
+    // `mirror` stays top6060 for the admin card; `mirrors` lists every client database.
+    const mirrors = await Promise.all(mirrorDb.mirrorTargets().map((prefix) => mirrorStatus(prefix)));
+    const mirror = mirrors.find((status) => status.prefix === "MIRROR_DB") || { enabled: false };
     try {
       await checkSourceDbConnection();
       const supervisor = getHealthStatus();
@@ -112,6 +114,7 @@ function createApp() {
         supervisor,
         sourceDatabase: "connected",
         mirror,
+        mirrors,
         redis: redis.getRedisStatus(),
         websocket: websocket.getSocketStatus(),
         pipelines: {
@@ -138,6 +141,7 @@ function createApp() {
         supervisor,
         sourceDatabase: "disconnected",
         mirror,
+        mirrors,
         redis: redis.getRedisStatus(),
         websocket: websocket.getSocketStatus(),
         pipelines: {

@@ -294,3 +294,74 @@ test("the outbox drops its oldest entries once it grows past its byte budget", a
   await write(12);
   assert.equal((await outbox(client)).length, raws.length + 2, "0 disables the byte cap");
 });
+
+function withTestant(t) {
+  Object.assign(process.env, {
+    MIRROR_EXTRA_DBS: "TESTANT_DB",
+    TESTANT_DB_ENABLED: "true",
+    TESTANT_DB_HOST: "testant.test",
+    TESTANT_DB_DATABASE: "testant",
+  });
+  t.after(() => {
+    for (const name of ["MIRROR_EXTRA_DBS", "TESTANT_DB_ENABLED", "TESTANT_DB_HOST", "TESTANT_DB_DATABASE"]) {
+      delete process.env[name];
+    }
+  });
+}
+
+test("every client database gets its own outbox; a repair can target one", async (t) => {
+  withTestant(t);
+  const client = fakeRedis();
+  t.mock.method(redis, "getRedisClient", async () => client);
+  assert.deepEqual(mirror.mirrorTargets(), ["MIRROR_DB", "TESTANT_DB"]);
+  assert.equal(mirror.outboxKey("TESTANT_DB"), "Mirror-Outbox-Rs:testant");
+
+  await mirror.wrapPool(fakeSource([])).query("UPDATE t_market SET isactive=? WHERE marketid=?", [false, "1.1"]);
+  mirror.queueForMirror("UPDATE t_matchfancy SET isactive=? WHERE fancyid=?", [false, "9.1"], "TESTANT_DB");
+  await mirror.flushRecording();
+
+  const sql = (key) => (client.lists.get(key) || []).map((raw) => JSON.parse(raw).sql);
+  assert.deepEqual(sql(mirror.outboxKey()), [["UPDATE t_market SET isactive=false WHERE marketid='1.1'"]]);
+  assert.deepEqual(sql(mirror.outboxKey("TESTANT_DB")), [
+    ["UPDATE t_market SET isactive=false WHERE marketid='1.1'"],
+    ["UPDATE t_matchfancy SET isactive=false WHERE fancyid='9.1'"],
+  ]);
+});
+
+test("one client database's outage never holds back another's outbox", async (t) => {
+  withTestant(t);
+  const client = fakeRedis();
+  t.mock.method(redis, "getRedisClient", async () => client);
+  const applied = { mirror_test: [], testant: [] };
+  t.mock.method(mysql, "createPool", ({ database }) => ({
+    getConnection: async () => ({
+      beginTransaction: async () => {},
+      query: async (sql) => {
+        if (database === "mirror_test") throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
+        applied[database].push(sql);
+      },
+      commit: async () => {},
+      rollback: async () => {},
+      release: () => {},
+    }),
+    end: async () => {},
+  }));
+  await mirror.wrapPool(fakeSource([])).query("UPDATE t_market SET isactive=? WHERE marketid=?", [false, "1.2"]);
+  await mirror.flushRecording();
+
+  mirror.startMirrorWorker();
+  t.after(() => mirror.closeMirror());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(applied.testant, ["UPDATE t_market SET isactive=false WHERE marketid='1.2'"]);
+  assert.equal(client.lists.get(mirror.outboxKey("TESTANT_DB")).length, 0);
+  assert.equal(client.lists.get(mirror.outboxKey()).length, 1, "top6060's write waits for top6060");
+  assert.match((await mirror.getMirrorStatus()).lastError, /ETIMEDOUT/);
+  assert.equal((await mirror.getMirrorStatus("TESTANT_DB")).lastError, null);
+});
+
+test("two client databases may not share an outbox", (t) => {
+  withTestant(t);
+  process.env.TESTANT_DB_OUTBOX_KEY = mirror.outboxKey();
+  t.after(() => delete process.env.TESTANT_DB_OUTBOX_KEY);
+  assert.throws(() => mirror.startMirrorWorker(), /share an outbox key/);
+});

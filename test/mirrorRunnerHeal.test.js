@@ -18,17 +18,20 @@ db.getSourcePool = () => ({
 });
 const { fetchAndStoreRunners } = require("../src/cron/marketDiscoverySync");
 
+// `mirrorMarkets` is one Set (top6060 alone) or { prefix: Set } for several client databases.
 function mockMirror(t, mirrorMarkets) {
+  const byPrefix = mirrorMarkets instanceof Set ? { MIRROR_DB: mirrorMarkets } : mirrorMarkets;
   const mirrorQueries = [];
   const queued = [];
   t.mock.method(mirrorDb, "mirrorEnabled", () => true);
-  t.mock.method(mirrorDb, "getMirrorPool", () => ({
+  t.mock.method(mirrorDb, "mirrorTargets", () => Object.keys(byPrefix));
+  t.mock.method(mirrorDb, "getMirrorPool", (prefix) => ({
     query: async (sql, ids) => {
       mirrorQueries.push(ids);
-      return [ids.filter((id) => mirrorMarkets.has(id)).map((marketid) => ({ marketid }))];
+      return [ids.filter((id) => byPrefix[prefix].has(id)).map((marketid) => ({ marketid }))];
     },
   }));
-  t.mock.method(mirrorDb, "queueForMirror", (sql, values) => queued.push({ sql, values }));
+  t.mock.method(mirrorDb, "queueForMirror", (sql, values, prefix) => queued.push({ sql, values, prefix }));
   t.mock.method(provider, "runners", async () => assert.fail("source already holds the runners"));
   return { mirrorQueries, queued };
 }
@@ -47,6 +50,7 @@ test("source runners missing from the mirror are queued once per cooldown", asyn
   assert.equal(result.mirrorRepairedMarkets, 1);
   assert.equal(queued.length, 1);
   assert.match(queued[0].sql, /INSERT INTO t_selectionid/);
+  assert.equal(queued[0].prefix, "MIRROR_DB");
   assert.deepEqual(queued[0].values, [[
     ["2026-10-13 16:21:11.135000", "1.501", "Over", 1, 0],
     ["2026-10-13 16:21:11.135000", "1.501", "Under", 2, 0],
@@ -79,6 +83,7 @@ test("nothing is checked while the mirror is disabled", async (t) => {
   ]);
   const { mirrorQueries, queued } = mockMirror(t, new Set());
   t.mock.method(mirrorDb, "mirrorEnabled", () => false);
+  t.mock.method(mirrorDb, "mirrorTargets", () => []);
   sourceQueries.length = 0;
 
   const result = await fetchAndStoreRunners(["1.504"]);
@@ -86,4 +91,33 @@ test("nothing is checked while the mirror is disabled", async (t) => {
   assert.equal(mirrorQueries.length, 0);
   assert.equal(queued.length, 0);
   assert.equal(sourceQueries.length, 1);
+});
+
+test("each client database is checked and repaired on its own", async (t) => {
+  sourceRunners.set("1.505", [
+    { createdon: "2026-10-14 10:00:00.000000", marketid: "1.505", runner_name: "Yes", selectionid: 6, is_redis_updated: 0 },
+  ]);
+  // top6060 already holds 1.505; testant does not.
+  const { queued } = mockMirror(t, { MIRROR_DB: new Set(["1.505"]), TESTANT_DB: new Set() });
+
+  const result = await fetchAndStoreRunners(["1.505"]);
+  assert.equal(result.mirrorRepairedMarkets, 1);
+  assert.deepEqual(
+    queued.map((entry) => entry.prefix),
+    ["TESTANT_DB"],
+  );
+
+  // A failing client database does not stop the next one from being checked.
+  sourceRunners.set("1.506", [
+    { createdon: "2026-10-14 10:00:00.000000", marketid: "1.506", runner_name: "No", selectionid: 7, is_redis_updated: 0 },
+  ]);
+  t.mock.method(mirrorDb, "getMirrorPool", (prefix) => ({
+    query: async () => {
+      if (prefix === "MIRROR_DB") throw new Error("connect ETIMEDOUT");
+      return [[]];
+    },
+  }));
+  const again = await fetchAndStoreRunners(["1.506"]);
+  assert.equal(again.mirrorRepairedMarkets, 1);
+  assert.equal(queued.at(-1).prefix, "TESTANT_DB");
 });

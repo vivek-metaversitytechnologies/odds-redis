@@ -1549,14 +1549,8 @@ async function writeMarketSettings(item) {
       connection.release();
     }
     invalidateMarkets([marketId]);
-    // Another team's cache: a failure there is logged and never fails this write or its retries.
-    if (matchOdds) {
-      void top6060Cache
-        .floorMatchOdds(eventId, marketId, limits.providerMaxBet)
-        .catch((error) =>
-          logger.error("[Top6060Redis] match settings update failed", { eventId, marketId, error: error.message }),
-        );
-    }
+    // Other teams' caches: a failure there is logged and never fails this write or its retries.
+    if (matchOdds) void top6060Cache.floorMatchOddsEverywhere(eventId, marketId, limits.providerMaxBet);
     const redis = await getRedisClient();
     if (!redis?.isOpen) throw new Error("Redis unavailable while publishing market settings");
     const key = `${process.env.REDIS_TICK_KEY_PREFIX || "Data-Rs:"}${eventId}`;

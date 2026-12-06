@@ -1,4 +1,4 @@
-// Copies fancy deactivation from the source to the mirror. Another application deactivates
+// Copies fancy deactivation from the source to each mirror (client) database. Another application deactivates
 // fancies on the source directly (isactive=0, often status=CLOSE); those writes bypass the
 // outbox, so the mirror keeps them active. Every run reads the fancies the mirror holds as
 // active, looks them up on the source, and queues isactive=0 through the outbox for each one
@@ -44,6 +44,42 @@ async function deactivatedOnSource(fancyIds) {
   return deactivated;
 }
 
+// Every client database is checked on its own: each holds a different set of active fancies.
+async function reconcileTarget(prefix, limit) {
+  const [mirrorRows] = await mirrorDb
+    .getMirrorPool(prefix)
+    .query("SELECT fancyid FROM t_matchfancy WHERE isactive=? ORDER BY fancyid", [true]);
+  const mirrorActive = mirrorRows.map((row) => String(row.fancyid));
+  const rows = (await deactivatedOnSource(mirrorActive)).slice(0, limit);
+  // One statement per copied status (null: isactive only), keyed on fancyid for the mirror.
+  const byStatus = new Map();
+  for (const row of rows) {
+    const status = String(row.status || "").toUpperCase();
+    const key = TERMINAL_STATUSES.has(status) ? row.status : null;
+    if (!byStatus.has(key)) byStatus.set(key, []);
+    byStatus.get(key).push(String(row.fancyid));
+  }
+  for (const [status, fancyIds] of byStatus) {
+    for (const batch of chunks(fancyIds, LOOKUP_BATCH_SIZE)) {
+      mirrorDb.queueForMirror(
+        status === null
+          ? "UPDATE t_matchfancy SET isactive=? WHERE fancyid IN (?) AND isactive=?"
+          : "UPDATE t_matchfancy SET isactive=?,status=? WHERE fancyid IN (?) AND isactive=?",
+        status === null ? [false, batch, true] : [false, status, batch, true],
+        prefix,
+      );
+    }
+  }
+  const result = {
+    mirrorActive: mirrorActive.length,
+    queued: rows.length,
+    byStatus: Object.fromEntries([...byStatus].map(([status, ids]) => [status ?? "unchanged", ids.length])),
+    fancyIds: rows.slice(0, 100).map((row) => String(row.fancyid)),
+  };
+  logger[rows.length ? "warn" : "debug"]("[MirrorFancyReconcile] completed", { prefix, ...result });
+  return result;
+}
+
 async function reconcileMirrorFancies() {
   if (!mirrorDb.mirrorEnabled()) return { skipped: true, reason: "mirror-disabled" };
   if (running) return { skipped: true, reason: "already-running" };
@@ -53,45 +89,29 @@ async function reconcileMirrorFancies() {
   state.lastError = null;
   try {
     const limit = integer("MIRROR_FANCY_RECONCILE_LIMIT", 5000, { min: 1 });
-    const [mirrorRows] = await mirrorDb.getMirrorPool().query(
-      "SELECT fancyid FROM t_matchfancy WHERE isactive=? ORDER BY fancyid",
-      [true],
-    );
-    const mirrorActive = mirrorRows.map((row) => String(row.fancyid));
-    const rows = (await deactivatedOnSource(mirrorActive)).slice(0, limit);
-    // One statement per copied status (null: isactive only), keyed on fancyid for the mirror.
-    const byStatus = new Map();
-    for (const row of rows) {
-      const status = String(row.status || "").toUpperCase();
-      const key = TERMINAL_STATUSES.has(status) ? row.status : null;
-      if (!byStatus.has(key)) byStatus.set(key, []);
-      byStatus.get(key).push(String(row.fancyid));
-    }
-    for (const [status, fancyIds] of byStatus) {
-      for (const batch of chunks(fancyIds, LOOKUP_BATCH_SIZE)) {
-        mirrorDb.queueForMirror(
-          status === null
-            ? "UPDATE t_matchfancy SET isactive=? WHERE fancyid IN (?) AND isactive=?"
-            : "UPDATE t_matchfancy SET isactive=?,status=? WHERE fancyid IN (?) AND isactive=?",
-          status === null ? [false, batch, true] : [false, status, batch, true],
-        );
+    const result = { skipped: false, databases: {} };
+    const errors = [];
+    // One client's outage must not stop the others from being reconciled.
+    for (const prefix of mirrorDb.mirrorTargets()) {
+      const name = mirrorDb.databaseName(prefix) || prefix;
+      try {
+        result.databases[name] = await reconcileTarget(prefix, limit);
+      } catch (error) {
+        result.databases[name] = { error: error.message };
+        errors.push(`${name}: ${error.message}`);
+        logger.error("[MirrorFancyReconcile] failed", { prefix, error: error.message });
       }
     }
-    const result = {
-      skipped: false,
-      mirrorActive: mirrorActive.length,
-      queued: rows.length,
-      byStatus: Object.fromEntries([...byStatus].map(([status, ids]) => [status ?? "unchanged", ids.length])),
-      fancyIds: rows.slice(0, 100).map((row) => String(row.fancyid)),
-    };
     state.lastResult = result;
     state.lastCompletedAt = new Date().toISOString();
-    logger[rows.length ? "warn" : "debug"]("[MirrorFancyReconcile] completed", result);
+    if (errors.length) {
+      state.lastError = errors.join("; ");
+      throw new Error(state.lastError);
+    }
     return result;
   } catch (error) {
     state.lastError = error.message;
     state.lastCompletedAt = new Date().toISOString();
-    logger.error("[MirrorFancyReconcile] failed", { error: error.message });
     throw error;
   } finally {
     running = false;

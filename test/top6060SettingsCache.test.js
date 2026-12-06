@@ -56,3 +56,27 @@ test("only a named Match Odds that is not a Bookmaker2 clone gets the floor", ()
   assert.equal(isMirrorMatchOdds("Bookmaker", "1.1"), false);
   assert.equal(isMirrorMatchOdds(null, "1.1"), false);
 });
+
+test("every client backend's cache is floored; one failing does not stop the others", async (t) => {
+  const mirrorDb = require("../src/config/mirrorDb");
+  t.mock.method(mirrorDb, "mirrorTargets", () => ["MIRROR_DB", "TESTANT_DB"]);
+  const entry = JSON.stringify({ eventId: 7, marketId: "1.1", type: "market", maxBet: 1 });
+  const testant = fakeRedis({ "matchsettings:7:1.1": entry });
+  cache.__testing__.setClient(
+    {
+      ...fakeRedis({}),
+      get: async () => {
+        throw new Error("READONLY");
+      },
+    },
+    "MIRROR_DB",
+  );
+  cache.__testing__.setClient(testant, "TESTANT_DB");
+  t.after(() => {
+    cache.__testing__.setClient(undefined, "MIRROR_DB");
+    cache.__testing__.setClient(undefined, "TESTANT_DB");
+  });
+
+  await cache.floorMatchOddsEverywhere("7", "1.1", 500);
+  assert.equal(JSON.parse(testant.store.get("matchsettings:7:1.1")).maxBet, 10000);
+});

@@ -330,6 +330,25 @@ database. The public API reads Redis only and is unaffected.
 - The `mirrorDatabase` health check reports lag, backlog, dead letters and dropped entries. It is
   never critical and never triggers recovery.
 
+#### More client databases
+
+Each mirror is a client site's database (top6060 is `MIRROR_DB_*`). More clients are listed by env
+prefix in `MIRROR_EXTRA_DBS` and configured like the first:
+
+```bash
+MIRROR_EXTRA_DBS=TESTANT_DB
+TESTANT_DB_ENABLED=true
+TESTANT_DB_HOST=...            # also _PORT, _USERNAME, _PASSWORD, _DATABASE, _SSL, _SSL_CA, _CONNECTION_LIMIT
+TESTANT_DB_OUTBOX_KEY=         # defaults to Mirror-Outbox-Rs:<database>; must differ from every other client's
+TESTANT_DB_SETTINGS_REDIS_URL= # the client backend's Redis holding matchsettings:*; unset skips that cache
+```
+
+Every client database gets every write, through its own outbox, worker and lock, so one client's
+outage never delays another. The fancy reconcile, the runner repair and the Match Odds max-bet floor
+(`MIRROR_MIN_MAX_BET`) apply to each one. Health: `mirrorDatabase` (top6060) and
+`mirrorDatabase_<database>` checks; `/health` → `mirrors` lists every outbox. Each outbox keeps its own
+`MIRROR_OUTBOX_MAX_BYTES` budget in the shared Redis.
+
 Set up an empty mirror once, then enable it:
 
 ```bash
