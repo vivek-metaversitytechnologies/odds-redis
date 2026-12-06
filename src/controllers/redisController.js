@@ -218,4 +218,5 @@ module.exports = {
   activeMatches,
   activeMatchesRedisOnly,
   liveMatchesRedisOnly,
+  loadActiveMatches,
 };

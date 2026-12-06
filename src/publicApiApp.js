@@ -3,6 +3,7 @@ const helmet = require("helmet");
 const redis = require("./config/redis");
 const redisController = require("./controllers/redisController");
 const { notFound, errorHandler } = require("./middleware/errorHandler");
+const antPublicRoutes = require("./routes/antPublicRoutes");
 
 function allowedOrigins() {
   return String(process.env.FRONTEND_ORIGINS || "http://localhost:5173")
@@ -70,6 +71,7 @@ function createPublicApiApp() {
   app.get("/betfair_api/active_match/:sportId", redisController.activeMatchesRedisOnly);
   app.get("/betfair_api/live_match", redisController.liveMatchesRedisOnly);
   app.get("/betfair_api/live_match/:sportId", redisController.liveMatchesRedisOnly);
+  app.use("/ant", antPublicRoutes.router);
   app.use(notFound);
   app.use(errorHandler);
   return app;
