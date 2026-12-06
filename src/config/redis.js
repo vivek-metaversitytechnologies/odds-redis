@@ -430,12 +430,24 @@ function hasAuthoritativeOddsName(entry) {
   return name.toLowerCase() !== `market ${marketId}`.toLowerCase();
 }
 
+// The vendor's display order arrives as `di` and is exposed as `srno`. Khado has no `di`: its
+// `srno` is the `d` difference badge, not an order, so Khado keeps its own order. Entries without
+// a number go last; ties keep their order (Array#sort is stable).
+function srnoOrder(group, entries) {
+  if (group === "Khado") return entries;
+  const rank = (entry) => {
+    const value = entry?.srno === "" || entry?.srno == null ? NaN : Number(entry.srno);
+    return Number.isFinite(value) ? value : Infinity;
+  };
+  return entries.sort((left, right) => rank(left) - rank(right) || 0);
+}
+
 function frontendEventPayload(payload) {
   const normalized = normalizeEventPayload(payload);
   return Object.fromEntries(
     PAYLOAD_GROUPS.map((group) => [
       group,
-      normalized[group].filter((entry) => {
+      srnoOrder(group, normalized[group]).filter((entry) => {
         const state = String(entry?.status ?? entry?.gstatus ?? entry?.s ?? "")
           .trim()
           .toUpperCase();
