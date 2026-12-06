@@ -25,6 +25,7 @@ const { closeBallByBallLog } = require("./utils/ballByBallFileLogger");
 const { closeMarketTrace } = require("./utils/marketTrace");
 const { closeBetPauseCache } = require("./services/betPauseCacheService");
 const { closeTop6060Cache } = require("./services/top6060SettingsCache");
+const { trackConnections } = require("./utils/closeHttpServer");
 const cronConfig = require("./config/cron");
 const { closeProviderRequests } = require("./services/providerApi");
 const providerMetrics = require("./services/providerMetrics");
@@ -39,6 +40,7 @@ async function startServer() {
     const listener = app.listen(Number(process.env.PORT || 3000), () => resolve(listener));
     listener.once("error", reject);
   });
+  const closeServer = trackConnections(server);
   frontendSocket.attachFrontendSocket(server);
   logger.info("HTTP server started", { port: server.address().port });
   websocket.setResultHandler(handleSocketGameOver);
@@ -122,8 +124,9 @@ async function startServer() {
       await providerMetrics.stop();
       await subscriptions.stopSkippedRetries();
       websocket.setResultHandler(null);
+      const serverClosed = closeServer();
       await frontendSocket.closeFrontendSocket();
-      await new Promise((resolve) => server.close(resolve));
+      await serverClosed;
       // Do not bulk-unsubscribe on SIGTERM/SIGINT. PM2 restarts replace this process and
       // the new socket immediately restores subscriptions. Explicit admin/result/event
       // unsubscribe operations still use the provider unsubscribe API.
