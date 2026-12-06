@@ -859,21 +859,25 @@ async function healTargetRunners(prefix, marketIds) {
       !mirrorRunnersConfirmed.has(cacheKey(marketId)) && !((mirrorRunnerChecks.get(cacheKey(marketId)) || 0) > now),
   );
   if (!candidates.length) return 0;
+  // Only markets the client database holds: one it excludes (or has not received yet) needs no runners.
   const [mirrorRows] = await mirrorDb.getMirrorPool(prefix).query(
-    `SELECT DISTINCT marketid FROM t_selectionid WHERE marketid IN (${candidates.map(() => "?").join(",")})`,
+    `SELECT m.marketid, EXISTS(SELECT 1 FROM t_selectionid s WHERE s.marketid=m.marketid) AS has_runners
+       FROM t_market m WHERE m.marketid IN (${candidates.map(() => "?").join(",")})`,
     candidates,
   );
-  const inMirror = new Set(mirrorRows.map((row) => String(row.marketid)));
-  for (const marketId of inMirror) {
+  const withRunners = new Set(
+    mirrorRows.filter((row) => Number(row.has_runners)).map((row) => String(row.marketid)),
+  );
+  for (const marketId of withRunners) {
     setBounded(mirrorRunnersConfirmed, cacheKey(marketId), true, DISCOVERY_CACHE_LIMIT);
   }
-  const absent = candidates.filter((marketId) => !inMirror.has(marketId));
-  if (!absent.length) return 0;
   // Re-checked after a cooldown, by when the queued rows have normally been applied.
   const cooldownMs = integer("MIRROR_RUNNER_CHECK_COOLDOWN_MS", 600000, { min: 60000 });
-  for (const marketId of absent) {
+  for (const marketId of candidates.filter((id) => !withRunners.has(id))) {
     setBounded(mirrorRunnerChecks, cacheKey(marketId), now + cooldownMs, DISCOVERY_CACHE_LIMIT);
   }
+  const absent = mirrorRows.map((row) => String(row.marketid)).filter((marketId) => !withRunners.has(marketId));
+  if (!absent.length) return 0;
   const [rows] = await getSourcePool().query(
     `SELECT createdon,marketid,runner_name,selectionid,is_redis_updated FROM t_selectionid
       WHERE marketid IN (${absent.map(() => "?").join(",")}) ORDER BY id ASC`,

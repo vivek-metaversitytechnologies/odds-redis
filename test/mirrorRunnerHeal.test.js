@@ -18,8 +18,10 @@ db.getSourcePool = () => ({
 });
 const { fetchAndStoreRunners } = require("../src/cron/marketDiscoverySync");
 
-// `mirrorMarkets` is one Set (top6060 alone) or { prefix: Set } for several client databases.
-function mockMirror(t, mirrorMarkets) {
+// `mirrorMarkets` (markets whose runners the mirror holds) is one Set (top6060 alone) or
+// { prefix: Set } for several client databases. Every queried market exists in the mirror unless
+// listed in `notInMirror`.
+function mockMirror(t, mirrorMarkets, notInMirror = new Set()) {
   const byPrefix = mirrorMarkets instanceof Set ? { MIRROR_DB: mirrorMarkets } : mirrorMarkets;
   const mirrorQueries = [];
   const queued = [];
@@ -28,7 +30,11 @@ function mockMirror(t, mirrorMarkets) {
   t.mock.method(mirrorDb, "getMirrorPool", (prefix) => ({
     query: async (sql, ids) => {
       mirrorQueries.push(ids);
-      return [ids.filter((id) => byPrefix[prefix].has(id)).map((marketid) => ({ marketid }))];
+      return [
+        ids
+          .filter((id) => !notInMirror.has(id))
+          .map((marketid) => ({ marketid, has_runners: byPrefix[prefix].has(marketid) ? 1 : 0 })),
+      ];
     },
   }));
   t.mock.method(mirrorDb, "queueForMirror", (sql, values, prefix) => queued.push({ sql, values, prefix }));
@@ -114,10 +120,24 @@ test("each client database is checked and repaired on its own", async (t) => {
   t.mock.method(mirrorDb, "getMirrorPool", (prefix) => ({
     query: async () => {
       if (prefix === "MIRROR_DB") throw new Error("connect ETIMEDOUT");
-      return [[]];
+      return [[{ marketid: "1.506", has_runners: 0 }]];
     },
   }));
   const again = await fetchAndStoreRunners(["1.506"]);
   assert.equal(again.mirrorRepairedMarkets, 1);
   assert.equal(queued.at(-1).prefix, "testant");
+});
+
+test("a market the client database does not hold (excluded or not yet received) gets no runners", async (t) => {
+  sourceRunners.set("1.507", [
+    { createdon: "2026-10-14 10:00:00.000000", marketid: "1.507", runner_name: "Home", selectionid: 8, is_redis_updated: 0 },
+  ]);
+  const { mirrorQueries, queued } = mockMirror(t, { testant: new Set() }, new Set(["1.507"]));
+
+  const result = await fetchAndStoreRunners(["1.507"]);
+  assert.equal(result.mirrorRepairedMarkets, 0);
+  assert.equal(queued.length, 0);
+  // Cooling down, not confirmed: it is checked again once the cooldown ends.
+  await fetchAndStoreRunners(["1.507"]);
+  assert.equal(mirrorQueries.length, 1);
 });

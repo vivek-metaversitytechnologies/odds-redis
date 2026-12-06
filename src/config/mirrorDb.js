@@ -39,6 +39,24 @@ const APPLY_QUERY_BYTES = 1024 * 1024;
 
 const PRIMARY = "MIRROR_DB";
 
+// Rows a client database must never hold, per database name: [table, condition on alias t].
+const FOOTBALL_TENNIS = "t.sportid IN ('1','2')";
+const MATCH_ODDS = "TRIM(t.marketname)='Match Odds' AND t.marketid NOT LIKE '%-BM2'";
+const EXCLUSIONS = {
+  // testant: cricket only, and no Match Odds.
+  testant: [
+    ["t_event", FOOTBALL_TENNIS],
+    ["t_series", FOOTBALL_TENNIS],
+    ["t_market", `${FOOTBALL_TENNIS} OR (${MATCH_ODDS})`],
+    // Runners of excluded markets, which are gone by now.
+    ["t_selectionid", "NOT EXISTS (SELECT 1 FROM t_market m WHERE m.marketid=t.marketid)"],
+    ["t_matchfancy", FOOTBALL_TENNIS],
+    ["t_fancyresult", FOOTBALL_TENNIS],
+    ["t_matchresult", `${FOOTBALL_TENNIS} OR (${MATCH_ODDS})`],
+    ["t_matchabondendtie", `${FOOTBALL_TENNIS} OR (${MATCH_ODDS})`],
+  ],
+};
+
 let recording = Promise.resolve();
 const targets = new Map();
 
@@ -50,6 +68,8 @@ function target(prefix) {
       timer: undefined,
       running: false,
       lockToken: undefined,
+      // false until the first batch has swept every row, not just the batch's own, for exclusions.
+      swept: false,
       stats: {
         recorded: 0,
         applied: 0,
@@ -57,6 +77,7 @@ function target(prefix) {
         dropped: 0,
         lost: 0,
         refused: 0,
+        excluded: 0,
         lastAppliedAt: null,
         lastError: null,
         lastErrorAt: null,
@@ -350,12 +371,18 @@ function statementQueries(statements) {
 
 // Entries are applied in one transaction, so a failure leaves none of them on the mirror.
 async function applyEntries(prefix, entries) {
+  const state = target(prefix);
+  const exclusions = EXCLUSIONS[databaseName(prefix)];
   const connection = await getMirrorPool(prefix).getConnection();
   try {
     await connection.beginTransaction();
     try {
+      const floors = exclusions && (await idFloors(connection, exclusions, state.swept));
       for (const query of statementQueries(entries.flatMap((entry) => entry.sql))) await connection.query(query);
+      const removed = exclusions ? await removeExcluded(connection, exclusions, floors) : 0;
       await connection.commit();
+      state.stats.excluded += removed;
+      if (exclusions) state.swept = true;
     } catch (error) {
       await connection.rollback().catch(() => {});
       throw error;
@@ -363,6 +390,26 @@ async function applyEntries(prefix, entries) {
   } finally {
     connection.release();
   }
+}
+
+// New rows get ids above the table's current maximum, so only those can need removing. Before the
+// first sweep every row is checked, which also clears rows written before an exclusion existed.
+async function idFloors(connection, exclusions, swept) {
+  if (!swept) return exclusions.map(() => 0);
+  const columns = exclusions.map(([table], index) => `(SELECT COALESCE(MAX(id),0) FROM ${table}) AS f${index}`);
+  const [[row]] = await connection.query(`SELECT ${columns.join(",")}`);
+  return exclusions.map((_, index) => Number(row[`f${index}`]));
+}
+
+// Same transaction as the batch, so the client never sees an excluded row.
+async function removeExcluded(connection, exclusions, floors) {
+  let removed = 0;
+  for (const [index, [table, condition]] of exclusions.entries()) {
+    const sql = `DELETE t FROM ${table} t WHERE t.id>? AND (${condition})`;
+    const [result] = await connection.query(sql, [floors[index]]);
+    removed += result?.affectedRows || 0;
+  }
+  return removed;
 }
 
 // A single worker must own the outbox: a second process popping entries could skip one
@@ -527,6 +574,7 @@ function flushRecording() {
 async function closeMirror() {
   for (const state of targets.values()) {
     state.running = false;
+    state.swept = false;
     clearTimeout(state.timer);
   }
   await recording;

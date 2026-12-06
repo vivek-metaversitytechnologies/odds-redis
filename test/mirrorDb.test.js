@@ -330,7 +330,9 @@ test("one client database's outage never holds back another's outbox", async (t)
       query: async (sql) => {
         assert.equal(host, "mirror.test", "every client database uses the MIRROR_DB server");
         if (database === "mirror_test") throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
-        applied[database].push(sql);
+        // testant's exclusion sweep is covered by its own test.
+        if (!sql.startsWith("DELETE")) applied[database].push(sql);
+        return [{ affectedRows: 0 }];
       },
       commit: async () => {},
       rollback: async () => {},
@@ -366,4 +368,75 @@ test("extra databases share the MIRROR_DB connection and never repeat top6060", 
   process.env.MIRROR_DB_ENABLED = "false";
   t.after(() => (process.env.MIRROR_DB_ENABLED = "true"));
   assert.deepEqual(mirror.mirrorTargets(), [], "extras follow MIRROR_DB_ENABLED");
+});
+
+test("testant drops football, tennis and Match Odds rows inside the applying transaction", async (t) => {
+  withTestant(t);
+  const client = fakeRedis();
+  t.mock.method(redis, "getRedisClient", async () => client);
+  const log = { mirror_test: [], testant: [] };
+  t.mock.method(mysql, "createPool", ({ database }) => ({
+    getConnection: async () => ({
+      beginTransaction: async () => log[database].push("BEGIN"),
+      query: async (sql, values) => {
+        log[database].push(values ? `${sql} [${values}]` : sql);
+        if (sql.startsWith("SELECT (SELECT COALESCE(MAX(id),0)")) {
+          return [[Object.fromEntries(Array.from({ length: 8 }, (_, index) => [`f${index}`, 100 + index]))]];
+        }
+        return [{ affectedRows: sql.startsWith("DELETE t FROM t_event") ? 2 : 0 }];
+      },
+      commit: async () => log[database].push("COMMIT"),
+      rollback: async () => {},
+      release: () => {},
+    }),
+    end: async () => {},
+  }));
+  const pool = mirror.wrapPool(fakeSource([]));
+  await pool.query("INSERT INTO t_event (eventid,sportid) VALUES (?,?)", ["1", "1"]);
+  await mirror.flushRecording();
+  mirror.startMirrorWorker();
+  t.after(() => mirror.closeMirror());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  const first = log.testant.slice(0, log.testant.indexOf("COMMIT") + 1);
+  assert.equal(first[0], "BEGIN");
+  assert.equal(first[1], "INSERT INTO t_event (eventid,sportid) VALUES ('1','1')");
+  // The first batch sweeps every row (floor 0), in dependency order, before the commit.
+  const deletes = first.filter((sql) => sql.startsWith("DELETE"));
+  assert.deepEqual(
+    deletes.map((sql) => sql.match(/FROM (\w+)/)[1]),
+    [
+      "t_event",
+      "t_series",
+      "t_market",
+      "t_selectionid",
+      "t_matchfancy",
+      "t_fancyresult",
+      "t_matchresult",
+      "t_matchabondendtie",
+    ],
+  );
+  assert.ok(deletes.every((sql) => sql.endsWith("[0]")));
+  assert.match(
+    deletes[2],
+    /sportid IN \('1','2'\) OR \(TRIM\(t\.marketname\)='Match Odds' AND t\.marketid NOT LIKE '%-BM2'\)/,
+  );
+  assert.equal((await mirror.getMirrorStatus("testant")).excluded, 2);
+  assert.ok(
+    log.mirror_test.every((sql) => !String(sql).startsWith("DELETE")),
+    "top6060 keeps everything",
+  );
+
+  // Later batches only check rows above each table's pre-batch maximum id.
+  await pool.query("INSERT INTO t_market (marketid,sportid) VALUES (?,?)", ["1.9", "4"]);
+  await mirror.flushRecording();
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const second = log.testant.slice(log.testant.indexOf("COMMIT") + 1);
+  assert.match(second[1], /^SELECT \(SELECT COALESCE\(MAX\(id\),0\) FROM t_event\) AS f0,/);
+  assert.equal(second[2], "INSERT INTO t_market (marketid,sportid) VALUES ('1.9','4')");
+  assert.match(
+    second.find((sql) => sql.startsWith("DELETE t FROM t_market")),
+    /\[102\]$/,
+  );
+  assert.equal(second.at(-1), "COMMIT");
 });
