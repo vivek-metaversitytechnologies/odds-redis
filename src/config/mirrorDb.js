@@ -1,5 +1,5 @@
 // Mirror databases: every write committed to the source database is replayed on each client
-// database (top6060 through MIRROR_DB_*, more through MIRROR_EXTRA_DBS) of the same tables. The source database stays authoritative for every read and
+// database (top6060 through MIRROR_DB_*, more named in MIRROR_EXTRA_DATABASES) of the same tables. The source database stays authoritative for every read and
 // decision; the mirror only follows. Committed statements are formatted to plain SQL and
 // appended to a Redis outbox, and a single worker applies them to the mirror in order, so a
 // mirror outage never blocks or fails a source write — its statements wait in the outbox.
@@ -42,7 +42,7 @@ const PRIMARY = "MIRROR_DB";
 let recording = Promise.resolve();
 const targets = new Map();
 
-// Per-database runtime state, keyed by env prefix (MIRROR_DB, TESTANT_DB, ...).
+// Per-database runtime state. A target is "MIRROR_DB" (top6060) or an extra database's name.
 function target(prefix) {
   if (!targets.has(prefix)) {
     targets.set(prefix, {
@@ -66,15 +66,15 @@ function target(prefix) {
   return targets.get(prefix);
 }
 
-// Env prefixes of the enabled client databases, top6060 (MIRROR_DB) first.
+// The enabled client databases, top6060 (MIRROR_DB) first. Extra databases live on the
+// MIRROR_DB server and share its connection settings; only the database name differs.
 function mirrorTargets() {
-  const extra = String(process.env.MIRROR_EXTRA_DBS || "")
+  if (!boolean("MIRROR_DB_ENABLED", false) || !process.env.MIRROR_DB_HOST) return [];
+  const extra = String(process.env.MIRROR_EXTRA_DATABASES || "")
     .split(",")
-    .map((prefix) => prefix.trim())
-    .filter(Boolean);
-  return [...new Set([PRIMARY, ...extra])].filter(
-    (prefix) => boolean(`${prefix}_ENABLED`, false) && Boolean(process.env[`${prefix}_HOST`]),
-  );
+    .map((name) => name.trim())
+    .filter((name) => name && name !== process.env.MIRROR_DB_DATABASE);
+  return [...new Set([PRIMARY, ...extra])];
 }
 
 function mirrorEnabled() {
@@ -82,12 +82,12 @@ function mirrorEnabled() {
 }
 
 function databaseName(prefix = PRIMARY) {
-  return process.env[`${prefix}_DATABASE`];
+  return prefix === PRIMARY ? process.env.MIRROR_DB_DATABASE : prefix;
 }
 
 // top6060 keeps MIRROR_OUTBOX_KEY, which prod pins to its pre-rename queue.
 function outboxKey(prefix = PRIMARY) {
-  const pinned = process.env[prefix === PRIMARY ? "MIRROR_OUTBOX_KEY" : `${prefix}_OUTBOX_KEY`];
+  const pinned = prefix === PRIMARY ? process.env.MIRROR_OUTBOX_KEY : null;
   return pinned || `Mirror-Outbox-Rs:${databaseName(prefix) || "mirror"}`;
 }
 
@@ -95,13 +95,13 @@ function getMirrorPool(prefix = PRIMARY) {
   const state = target(prefix);
   if (state.pool) return state.pool;
   state.pool = mysql.createPool({
-    host: process.env[`${prefix}_HOST`],
-    port: Number(process.env[`${prefix}_PORT`] || 3306),
-    user: process.env[`${prefix}_USERNAME`],
-    password: process.env[`${prefix}_PASSWORD`],
+    host: process.env.MIRROR_DB_HOST,
+    port: Number(process.env.MIRROR_DB_PORT || 3306),
+    user: process.env.MIRROR_DB_USERNAME,
+    password: process.env.MIRROR_DB_PASSWORD,
     database: databaseName(prefix),
     waitForConnections: true,
-    connectionLimit: Number(process.env[`${prefix}_CONNECTION_LIMIT`] || 4),
+    connectionLimit: Number(process.env.MIRROR_DB_CONNECTION_LIMIT || 4),
     queueLimit: 0,
     // Outbox statements are already formatted and escaped; batching them into one query saves
     // a network round trip per statement to the remote mirror.
@@ -109,7 +109,7 @@ function getMirrorPool(prefix = PRIMARY) {
     dateStrings: true,
     typeCast: mysqlTypeCast,
     // A mirror reached over the internet (e.g. Azure Database for MySQL) should be encrypted.
-    ...mysqlSsl(prefix),
+    ...mysqlSsl("MIRROR_DB"),
   });
   return state.pool;
 }

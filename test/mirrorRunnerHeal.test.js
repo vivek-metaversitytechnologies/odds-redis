@@ -98,13 +98,13 @@ test("each client database is checked and repaired on its own", async (t) => {
     { createdon: "2026-10-14 10:00:00.000000", marketid: "1.505", runner_name: "Yes", selectionid: 6, is_redis_updated: 0 },
   ]);
   // top6060 already holds 1.505; testant does not.
-  const { queued } = mockMirror(t, { MIRROR_DB: new Set(["1.505"]), TESTANT_DB: new Set() });
+  const { queued } = mockMirror(t, { MIRROR_DB: new Set(["1.505"]), testant: new Set() });
 
   const result = await fetchAndStoreRunners(["1.505"]);
   assert.equal(result.mirrorRepairedMarkets, 1);
   assert.deepEqual(
     queued.map((entry) => entry.prefix),
-    ["TESTANT_DB"],
+    ["testant"],
   );
 
   // A failing client database does not stop the next one from being checked.
@@ -119,5 +119,5 @@ test("each client database is checked and repaired on its own", async (t) => {
   }));
   const again = await fetchAndStoreRunners(["1.506"]);
   assert.equal(again.mirrorRepairedMarkets, 1);
-  assert.equal(queued.at(-1).prefix, "TESTANT_DB");
+  assert.equal(queued.at(-1).prefix, "testant");
 });

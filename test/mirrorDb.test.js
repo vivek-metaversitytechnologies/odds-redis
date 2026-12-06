@@ -296,33 +296,24 @@ test("the outbox drops its oldest entries once it grows past its byte budget", a
 });
 
 function withTestant(t) {
-  Object.assign(process.env, {
-    MIRROR_EXTRA_DBS: "TESTANT_DB",
-    TESTANT_DB_ENABLED: "true",
-    TESTANT_DB_HOST: "testant.test",
-    TESTANT_DB_DATABASE: "testant",
-  });
-  t.after(() => {
-    for (const name of ["MIRROR_EXTRA_DBS", "TESTANT_DB_ENABLED", "TESTANT_DB_HOST", "TESTANT_DB_DATABASE"]) {
-      delete process.env[name];
-    }
-  });
+  process.env.MIRROR_EXTRA_DATABASES = "testant";
+  t.after(() => delete process.env.MIRROR_EXTRA_DATABASES);
 }
 
 test("every client database gets its own outbox; a repair can target one", async (t) => {
   withTestant(t);
   const client = fakeRedis();
   t.mock.method(redis, "getRedisClient", async () => client);
-  assert.deepEqual(mirror.mirrorTargets(), ["MIRROR_DB", "TESTANT_DB"]);
-  assert.equal(mirror.outboxKey("TESTANT_DB"), "Mirror-Outbox-Rs:testant");
+  assert.deepEqual(mirror.mirrorTargets(), ["MIRROR_DB", "testant"]);
+  assert.equal(mirror.outboxKey("testant"), "Mirror-Outbox-Rs:testant");
 
   await mirror.wrapPool(fakeSource([])).query("UPDATE t_market SET isactive=? WHERE marketid=?", [false, "1.1"]);
-  mirror.queueForMirror("UPDATE t_matchfancy SET isactive=? WHERE fancyid=?", [false, "9.1"], "TESTANT_DB");
+  mirror.queueForMirror("UPDATE t_matchfancy SET isactive=? WHERE fancyid=?", [false, "9.1"], "testant");
   await mirror.flushRecording();
 
   const sql = (key) => (client.lists.get(key) || []).map((raw) => JSON.parse(raw).sql);
   assert.deepEqual(sql(mirror.outboxKey()), [["UPDATE t_market SET isactive=false WHERE marketid='1.1'"]]);
-  assert.deepEqual(sql(mirror.outboxKey("TESTANT_DB")), [
+  assert.deepEqual(sql(mirror.outboxKey("testant")), [
     ["UPDATE t_market SET isactive=false WHERE marketid='1.1'"],
     ["UPDATE t_matchfancy SET isactive=false WHERE fancyid='9.1'"],
   ]);
@@ -333,10 +324,11 @@ test("one client database's outage never holds back another's outbox", async (t)
   const client = fakeRedis();
   t.mock.method(redis, "getRedisClient", async () => client);
   const applied = { mirror_test: [], testant: [] };
-  t.mock.method(mysql, "createPool", ({ database }) => ({
+  t.mock.method(mysql, "createPool", ({ host, database }) => ({
     getConnection: async () => ({
       beginTransaction: async () => {},
       query: async (sql) => {
+        assert.equal(host, "mirror.test", "every client database uses the MIRROR_DB server");
         if (database === "mirror_test") throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
         applied[database].push(sql);
       },
@@ -353,15 +345,25 @@ test("one client database's outage never holds back another's outbox", async (t)
   t.after(() => mirror.closeMirror());
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.deepEqual(applied.testant, ["UPDATE t_market SET isactive=false WHERE marketid='1.2'"]);
-  assert.equal(client.lists.get(mirror.outboxKey("TESTANT_DB")).length, 0);
+  assert.equal(client.lists.get(mirror.outboxKey("testant")).length, 0);
   assert.equal(client.lists.get(mirror.outboxKey()).length, 1, "top6060's write waits for top6060");
   assert.match((await mirror.getMirrorStatus()).lastError, /ETIMEDOUT/);
-  assert.equal((await mirror.getMirrorStatus("TESTANT_DB")).lastError, null);
+  assert.equal((await mirror.getMirrorStatus("testant")).lastError, null);
 });
 
 test("two client databases may not share an outbox", (t) => {
   withTestant(t);
-  process.env.TESTANT_DB_OUTBOX_KEY = mirror.outboxKey();
-  t.after(() => delete process.env.TESTANT_DB_OUTBOX_KEY);
+  process.env.MIRROR_OUTBOX_KEY = "Mirror-Outbox-Rs:testant";
+  t.after(() => delete process.env.MIRROR_OUTBOX_KEY);
   assert.throws(() => mirror.startMirrorWorker(), /share an outbox key/);
+});
+
+test("extra databases share the MIRROR_DB connection and never repeat top6060", (t) => {
+  process.env.MIRROR_EXTRA_DATABASES = " testant , mirror_test,testant";
+  t.after(() => delete process.env.MIRROR_EXTRA_DATABASES);
+  assert.deepEqual(mirror.mirrorTargets(), ["MIRROR_DB", "testant"]);
+  assert.equal(mirror.databaseName("testant"), "testant");
+  process.env.MIRROR_DB_ENABLED = "false";
+  t.after(() => (process.env.MIRROR_DB_ENABLED = "true"));
+  assert.deepEqual(mirror.mirrorTargets(), [], "extras follow MIRROR_DB_ENABLED");
 });

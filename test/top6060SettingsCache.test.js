@@ -59,7 +59,7 @@ test("only a named Match Odds that is not a Bookmaker2 clone gets the floor", ()
 
 test("every client backend's cache is floored; one failing does not stop the others", async (t) => {
   const mirrorDb = require("../src/config/mirrorDb");
-  t.mock.method(mirrorDb, "mirrorTargets", () => ["MIRROR_DB", "TESTANT_DB"]);
+  t.mock.method(mirrorDb, "mirrorTargets", () => ["MIRROR_DB", "testant"]);
   const entry = JSON.stringify({ eventId: 7, marketId: "1.1", type: "market", maxBet: 1 });
   const testant = fakeRedis({ "matchsettings:7:1.1": entry });
   cache.__testing__.setClient(
@@ -71,12 +71,21 @@ test("every client backend's cache is floored; one failing does not stop the oth
     },
     "MIRROR_DB",
   );
-  cache.__testing__.setClient(testant, "TESTANT_DB");
+  cache.__testing__.setClient(testant, "testant");
   t.after(() => {
     cache.__testing__.setClient(undefined, "MIRROR_DB");
-    cache.__testing__.setClient(undefined, "TESTANT_DB");
+    cache.__testing__.setClient(undefined, "testant");
   });
 
   await cache.floorMatchOddsEverywhere("7", "1.1", 500);
   assert.equal(JSON.parse(testant.store.get("matchsettings:7:1.1")).maxBet, 10000);
+});
+
+test("an extra database's backend Redis is read from MIRROR_SETTINGS_REDIS_URLS", (t) => {
+  process.env.MIRROR_SETTINGS_REDIS_URLS = "other=redis://a:1, testant=redis://default:p=w@b:2";
+  t.after(() => delete process.env.MIRROR_SETTINGS_REDIS_URLS);
+  const { settingsRedisUrl } = cache.__testing__;
+  assert.equal(settingsRedisUrl("testant"), "redis://default:p=w@b:2", "split on the first = only");
+  assert.equal(settingsRedisUrl("missing"), null);
+  assert.match(settingsRedisUrl("MIRROR_DB"), /mutual-brown-frame/);
 });

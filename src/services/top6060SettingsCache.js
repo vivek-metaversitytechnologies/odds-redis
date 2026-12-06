@@ -1,8 +1,9 @@
 // A client site's backend (top6060 first) caches each market's limits in its own Redis as
 // `matchsettings:<eventId>:<marketId>` and reads max bet from there, not from its database.
 // Match Odds max bet changes are copied into that cache with the mirror's floor. Only keys the
-// backend already created are changed; their other fields and TTL are kept. Each client database
-// names its backend's Redis with <PREFIX>_SETTINGS_REDIS_URL; top6060 defaults to the one below.
+// backend already created are changed; their other fields and TTL are kept. top6060's backend
+// Redis is the one below; an extra database's is named in MIRROR_SETTINGS_REDIS_URLS as
+// `<database>=<url>`, comma-separated. A database without one skips this cache.
 const { createClient } = require("redis");
 const logger = require("../utils/logger");
 const { MIRROR_MIN_MAX_BET } = require("../utils/marketLimits");
@@ -11,11 +12,16 @@ const mirrorDb = require("../config/mirrorDb");
 const TOP6060_REDIS_URL =
   "redis://default:J8IlyWVg6tL7IIQP876173vX9VPxRn5p@mutual-brown-frame-35964.db.redis.io:14000";
 
-// Per client database prefix: { client, connecting }.
+// Per mirror target ("MIRROR_DB" or a database name): { client, connecting }.
 const clients = new Map();
 
 function settingsRedisUrl(prefix) {
-  return process.env[`${prefix}_SETTINGS_REDIS_URL`] || (prefix === "MIRROR_DB" ? TOP6060_REDIS_URL : null);
+  if (prefix === "MIRROR_DB") return TOP6060_REDIS_URL;
+  for (const pair of String(process.env.MIRROR_SETTINGS_REDIS_URLS || "").split(",")) {
+    const at = pair.indexOf("=");
+    if (at > 0 && pair.slice(0, at).trim() === prefix) return pair.slice(at + 1).trim();
+  }
+  return null;
 }
 
 async function getClient(prefix = "MIRROR_DB") {
@@ -90,6 +96,7 @@ module.exports = {
   floorMatchOddsEverywhere,
   closeTop6060Cache,
   __testing__: {
+    settingsRedisUrl,
     setClient(value, prefix = "MIRROR_DB") {
       clients.set(prefix, { client: value });
     },

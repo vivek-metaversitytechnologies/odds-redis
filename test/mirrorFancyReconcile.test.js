@@ -16,7 +16,7 @@ const { reconcileMirrorFancies } = require("../src/cron/mirrorFancyReconcile");
 // `activeOnMirror` is one list (top6060 alone) or { prefix: list } for several client databases.
 function mockMirror(t, activeOnMirror) {
   const byPrefix = Array.isArray(activeOnMirror) ? { MIRROR_DB: activeOnMirror } : activeOnMirror;
-  const names = { MIRROR_DB: "top6060", TESTANT_DB: "testant" };
+  const names = { MIRROR_DB: "top6060", testant: "testant" };
   const queued = [];
   t.mock.method(mirrorDb, "mirrorEnabled", () => true);
   t.mock.method(mirrorDb, "mirrorTargets", () => Object.keys(byPrefix));
@@ -76,7 +76,7 @@ test("each client database is reconciled against its own active fancies", async 
   sourceFancies.clear();
   sourceFancies.set("4.5-F2", { isactive: false, status: "CLOSE" });
   sourceFancies.set("4.6-F2", { isactive: false, status: "CLOSE" });
-  const queued = mockMirror(t, { MIRROR_DB: ["4.5-F2"], TESTANT_DB: ["4.5-F2", "4.6-F2"] });
+  const queued = mockMirror(t, { MIRROR_DB: ["4.5-F2"], testant: ["4.5-F2", "4.6-F2"] });
 
   const result = await reconcileMirrorFancies();
   assert.equal(result.databases.top6060.queued, 1);
@@ -85,7 +85,7 @@ test("each client database is reconciled against its own active fancies", async 
     queued.map(({ values, prefix }) => [prefix, values[2]]),
     [
       ["MIRROR_DB", ["4.5-F2"]],
-      ["TESTANT_DB", ["4.5-F2", "4.6-F2"]],
+      ["testant", ["4.5-F2", "4.6-F2"]],
     ],
   );
 });
@@ -93,11 +93,11 @@ test("each client database is reconciled against its own active fancies", async 
 test("one unreachable client database does not stop the others", async (t) => {
   sourceFancies.clear();
   sourceFancies.set("4.7-F2", { isactive: false, status: "CLOSE" });
-  const queued = mockMirror(t, { MIRROR_DB: new Error("connect ETIMEDOUT"), TESTANT_DB: ["4.7-F2"] });
+  const queued = mockMirror(t, { MIRROR_DB: new Error("connect ETIMEDOUT"), testant: ["4.7-F2"] });
 
   await assert.rejects(reconcileMirrorFancies(), /top6060: connect ETIMEDOUT/);
   assert.deepEqual(
     queued.map(({ prefix }) => prefix),
-    ["TESTANT_DB"],
+    ["testant"],
   );
 });
