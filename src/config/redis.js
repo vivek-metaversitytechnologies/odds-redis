@@ -1555,7 +1555,8 @@ async function writeMarketSettings(item) {
     if (!redis?.isOpen) throw new Error("Redis unavailable while publishing market settings");
     const key = `${process.env.REDIS_TICK_KEY_PREFIX || "Data-Rs:"}${eventId}`;
     const current = eventPayloadCache.get(eventId) || JSON.parse((await redis.get(key)) || "null");
-    if (!current) throw new Error(`Redis event snapshot missing for market settings event ${eventId}`);
+    // No snapshot to patch: the committed DB row is the source a later snapshot reads maxBet from.
+    if (!current) return { eventId, payload: null, published: false };
     const payload = normalizeEventPayload(structuredClone(current));
     let changed = false;
     for (const group of PAYLOAD_GROUPS) {

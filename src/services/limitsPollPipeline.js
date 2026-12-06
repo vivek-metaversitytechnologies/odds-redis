@@ -210,6 +210,10 @@ function createPipeline({ name, groups, defaults }) {
       } catch (error) {
         run.applyFailed += 1;
         writeMarketLimitsOutcome("POLL_FAILED", item, error.message);
+        // No DB row to write: skip it for the same while as a market the provider omits.
+        if (error.code === "MARKET_SETTINGS_TARGET_MISSING") {
+          setBounded(unsupported, mid, Date.now() + cfg.unsupportedTtlMs, UNSUPPORTED_TRACK_LIMIT);
+        }
       }
     }
     const retryAt = Date.now() + cfg.unsupportedTtlMs;

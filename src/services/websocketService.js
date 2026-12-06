@@ -468,7 +468,9 @@ function applyMarketSettings(item) {
 function trackedApplyMarketSettings(item) {
   const write = applyMarketSettings(item);
   marketSettingsWrites.add(write);
-  void write.finally(() => marketSettingsWrites.delete(write));
+  // then(done, done), not finally: a finally chain re-rejects with nobody listening (unhandled rejection).
+  const done = () => marketSettingsWrites.delete(write);
+  write.then(done, done);
   return write;
 }
 

@@ -138,6 +138,37 @@ test("markets the provider omits are not requested again until the backoff expir
   assert.equal(second.unsupported, 1);
 });
 
+test("a market with no DB row is not polled again until the backoff expires", async (t) => {
+  const { calls } = setup(t, {
+    payloads: { 7: { Bookmaker: [entry("4.norow-BM", 1, 1), entry("4.ok-BM", 1, 1)] } },
+    settings: { "4.norow-BM": { ms: 100, mas: 1000 }, "4.ok-BM": { ms: 100, mas: 1000 } },
+  });
+  websocket.applyMarketSettings.mock.mockImplementation(async (item) => {
+    if (item.mid === "4.norow-BM") {
+      throw Object.assign(new Error("Market settings target not found"), { code: "MARKET_SETTINGS_TARGET_MISSING" });
+    }
+  });
+  const poller = pipeline(["Bookmaker"]);
+
+  const first = await poller.runOnce();
+  const second = await poller.runOnce();
+
+  assert.equal(first.applyFailed, 1);
+  assert.deepEqual(calls[1].mids, ["4.ok-BM"]);
+  assert.equal(second.unsupported, 1);
+});
+
+test("a failed settings write rejects to its caller without an unhandled rejection", async (t) => {
+  t.mock.method(redisStore, "writeMarketSettings", async () => { throw new Error("DB down"); });
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  await assert.rejects(websocket.applyMarketSettings({ eid: 1, mid: "1.x", settings: { mas: 5 } }), /DB down/);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(unhandled, []);
+});
+
 test("a room update that lands during the request wins over the HTTP response", async (t) => {
   const { applied } = setup(t, { payloads: { 7: { Odds: [entry("1.1", 100, 1)] } } });
   t.mock.method(provider, "marketSettings", async () => {

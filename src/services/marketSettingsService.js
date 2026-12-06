@@ -172,7 +172,9 @@ async function loadInitialSettings(ids, apply, { force = false } = {}) {
           if (recovering) writeMarketLimitsOutcome("RECOVERED", item);
         } catch (error) {
           failed += 1;
-          pendingRetries.add(item.mid);
+          // A market with no DB row does not gain one by retrying every few seconds: back off like an omission.
+          if (error.code === "MARKET_SETTINGS_TARGET_MISSING") noteOmitted(item.mid);
+          else pendingRetries.add(item.mid);
           logger.error("[MarketSettings] initial settings apply failed", {
             marketId: item.mid,
             error: error.message,

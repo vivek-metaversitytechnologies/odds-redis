@@ -152,6 +152,17 @@ test("market settings persist both DB tables and preserve live prices across lat
   assert.equal(rollbacks, 1);
   assert.equal(rows.get("1.9904").maxbet, 250000);
   assert.equal(store.get("Data-Rs:9904"), stored);
+
+  // An event with no Redis snapshot yet: the DB row is saved and the write is not a failure.
+  failFancy = false;
+  rows.set("1.9905", { marketid: "1.9905", eventid: 9905, marketname: "Winner", isactive: true, minbet: 100, maxbet: 1000 });
+  assert.deepEqual(await redis.writeMarketSettings({ eid: 9905, mid: "1.9905", settings: { mas: 7000 } }), {
+    eventId: "9905",
+    payload: null,
+    published: false,
+  });
+  assert.equal(rows.get("1.9905").maxbet, 7000);
+  assert.equal(store.has("Data-Rs:9905"), false);
 });
 
 test("market settings reject an unknown market/event pair", async (t) => {

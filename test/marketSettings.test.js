@@ -173,6 +173,20 @@ test("a market the provider keeps omitting is set aside instead of retried forev
   assert.equal(fetch.mock.callCount(), 3);
 });
 
+test("a market with no DB row is set aside after a few tries instead of retried forever", async (t) => {
+  const fetch = t.mock.method(provider, "marketSettings", async () => [{ eid: 5, mid: "4.norow-BM", settings: { ms: 1, mas: 2 } }]);
+  const apply = async () => {
+    throw Object.assign(new Error("Market settings target not found"), { code: "MARKET_SETTINGS_TARGET_MISSING" });
+  };
+  const { pendingRetries } = marketSettings.__testing__;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    await marketSettings.loadInitialSettings(["4.norow-BM"], apply, { force: true });
+  }
+  assert.equal(pendingRetries.has("4.norow-BM"), false);
+  assert.equal((await marketSettings.loadInitialSettings(["4.norow-BM"], apply, { force: true })).requested, 0);
+  assert.equal(fetch.mock.callCount(), 3);
+});
+
 test("a market omitted once and then answered starts its omission count afresh", async (t) => {
   let answer = false;
   t.mock.method(provider, "marketSettings", async (mids) =>
